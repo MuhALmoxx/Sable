@@ -5,9 +5,10 @@ import SwiftUI
 /// The bar under the library while videos are being selected: "N selected", Select all,
 /// Translate… (the one primary action) and Done.
 struct LibrarySelectionBar: View {
+    /// Every selected video, also the ones a search hides right now.
     let selectedCount: Int
-    /// Videos "Select all" covers: the ones shown, without missing files.
-    let selectableCount: Int
+    /// "Select all" would add something: a video that is shown (and not missing) is not selected yet.
+    let canSelectAll: Bool
     let onSelectAll: () -> Void
     let onTranslate: () -> Void
     let onDone: () -> Void
@@ -57,7 +58,7 @@ struct LibrarySelectionBar: View {
         Button("Select all") { onSelectAll() }
             .buttonStyle(PixelButtonStyle(kind: .ghost, compact: true))
             .frame(minHeight: Spacing.touch)
-            .disabled(selectableCount == 0 || selectedCount >= selectableCount)
+            .disabled(!canSelectAll)
             .accessibilityHint("Selects every video shown")
             .accessibilityIdentifier(AX.LibrarySelection.selectAll)
     }

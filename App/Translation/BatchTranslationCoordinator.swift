@@ -28,7 +28,8 @@ struct BatchConfirmation: Equatable {
     var videos: Int
     /// Videos left out because an Arabic translation exists.
     var skipped: Int
-    /// Videos whose subtitles could not be read (they are listed as failed).
+    /// Videos whose subtitles could not be read: they are not in `estimate`, are not sent under
+    /// this confirmation and are listed as failed.
     var unreadable: Int
     /// Everything that would be sent, added up over the videos.
     var estimate: CostEstimate
@@ -70,9 +71,17 @@ final class BatchTranslationCoordinator {
     @ObservationIgnored private var prepareTask: Task<Void, Never>?
     @ObservationIgnored private var prepareGeneration = 0
     @ObservationIgnored private var pendingPlan: Plan?
+    /// Paid and plan batches: the videos whose work a confirmation of this launch showed, with
+    /// the model in use now. Nothing is sent for a video that is not in here (see `run`), so a
+    /// relaunch, a model change, or subtitles that could not be read when the totals were shown
+    /// always lead to a new confirmation for that video.
+    @ObservationIgnored private var confirmedVideoIDs: Set<UUID> = []
     @ObservationIgnored private var saveTask: Task<Void, Never>?
     @ObservationIgnored private var keepAwakeTask: Task<Void, Never>?
     @ObservationIgnored private var activeObserver: NSObjectProtocol?
+
+    /// Shown on a video of a paid or plan batch that was in no estimate the person confirmed.
+    static let unconfirmedMessage = "This video was not part of the estimate you confirmed. Tap Retry to confirm it."
 
     /// What `confirm()` carries out.
     private struct Plan {
@@ -81,6 +90,8 @@ final class BatchTranslationCoordinator {
         var retranslate: Bool
         var items: [BatchQueue.NewItem]
         var retryIDs: Set<UUID>?
+        /// The videos whose work is in the estimate that was shown.
+        var covered: Set<UUID> = []
     }
 
     /// The result of reading the chosen sources.
@@ -90,6 +101,8 @@ final class BatchTranslationCoordinator {
         var toTranslate = 0
         var skipped = 0
         var unreadable = 0
+        /// The videos whose work is part of `estimate`.
+        var estimated: Set<UUID> = []
     }
 
     /// One video to read while preparing.
@@ -126,6 +139,9 @@ final class BatchTranslationCoordinator {
     }
 
     // MARK: State for the UI
+
+    /// A batch is translating right now (it keeps the screen awake while it does).
+    var isRunning: Bool { queue?.state == .running }
 
     /// A batch exists and still has videos to translate.
     var hasUnfinishedBatch: Bool {
@@ -176,7 +192,8 @@ final class BatchTranslationCoordinator {
                 self.startProblem = "None of the chosen videos is in the library any more."
                 return
             }
-            let plan = Plan(purpose: .start, providerID: providerID, retranslate: retranslate, items: reading.items, retryIDs: nil)
+            let plan = Plan(purpose: .start, providerID: providerID, retranslate: retranslate, items: reading.items, retryIDs: nil,
+                            covered: reading.estimated)
             self.proceed(with: plan, reading: reading, services: services)
         }
     }
@@ -229,11 +246,14 @@ final class BatchTranslationCoordinator {
                                                concurrency: concurrency, retranslate: plan.retranslate,
                                                requiresConfirmation: descriptor.isPaid || descriptor.usesSubscriptionAllowance)
             queue = BatchQueue(settings: settings, items: plan.items)
+            confirmedVideoIDs = plan.covered
             save()
             updateKeepAwake()
         case .resume:
+            confirmedVideoIDs.formUnion(plan.covered)
             update { $0.resume(confirmed: true) }
         case .retryFailed:
+            confirmedVideoIDs.formUnion(plan.covered)
             update { $0.retryFailed(plan.retryIDs, confirmed: true) }
         }
         pump()
@@ -270,12 +290,16 @@ final class BatchTranslationCoordinator {
         guard let services, let current = queue, prepareTask == nil else { return }
         let targets = current.items.filter { $0.state == .failed && (videoIDs?.contains($0.videoID) ?? true) }
         guard !targets.isEmpty else { return }
-        // A paid or plan batch confirms first what no confirmation covered yet: a finished batch
-        // after a relaunch (a paused one confirms on Resume), and videos whose subtitles could
-        // not be read when the batch was confirmed, so they were not part of its estimate.
+        // A confirmation on screen no longer matches what would run: withdraw it.
+        if preparation != nil { cancelPreparation() }
+        // A paid or plan batch confirms first what no confirmation of this launch covered: failed
+        // videos after a relaunch, after a model change, and videos whose subtitles could not be
+        // read when the totals were shown, so they were not part of any estimate.
         var confirmFirst = false
         if current.settings.requiresConfirmation {
-            confirmFirst = current.awaitingConfirmation ? current.state == .finished : targets.contains { $0.attempts == 0 }
+            // Paused and waiting for its confirmation: Resume reads and shows these videos too.
+            let coveredByResume = current.awaitingConfirmation && current.state == .paused
+            confirmFirst = !coveredByResume && targets.contains { !confirmedVideoIDs.contains($0.videoID) }
         }
         if confirmFirst {
             let requests = targets.map {
@@ -295,6 +319,7 @@ final class BatchTranslationCoordinator {
         stopJobs()
         guard queue != nil else { return }
         queue = nil
+        confirmedVideoIDs.removeAll()
         save()
         updateKeepAwake()
     }
@@ -313,7 +338,7 @@ final class BatchTranslationCoordinator {
                                                 generation: generation, services: services) else { return }
             self.prepareTask = nil
             let plan = Plan(purpose: purpose, providerID: providerID, retranslate: current.settings.retranslate,
-                            items: [], retryIDs: retryIDs)
+                            items: [], retryIDs: retryIDs, covered: reading.estimated)
             self.proceed(with: plan, reading: reading, services: services)
         }
     }
@@ -377,6 +402,8 @@ final class BatchTranslationCoordinator {
         guard let current = queue else { return }
         let model = services.translation.modelID(for: current.settings.providerID)
         guard !model.isEmpty, model != current.settings.modelID else { return }
+        // Every earlier confirmation showed the old model and its price.
+        confirmedVideoIDs.removeAll()
         update { $0.changeModel(to: model) }
     }
 
@@ -423,6 +450,7 @@ final class BatchTranslationCoordinator {
                 guard isCurrentPreparation(generation) else { return nil }
                 reading.estimate = reading.estimate + work
                 reading.toTranslate += 1
+                reading.estimated.insert(item.id)
                 reading.items.append(BatchQueue.NewItem(videoID: item.id, title: item.title, sourceTrackID: track.id,
                                                         sourceLabel: label, totalLines: document.cues.count,
                                                         existingTranslationID: existing))
@@ -521,6 +549,12 @@ final class BatchTranslationCoordinator {
             return
         }
         guard owns(videoID, token) else { return }
+        // Backstop: a paid or plan batch never sends a video that no confirmation of this launch
+        // showed (its subtitles could not be read when the totals were added up, for example).
+        if settings.requiresConfirmation, !confirmedVideoIDs.contains(videoID) {
+            update { $0.fail(videoID, message: Self.unconfirmedMessage, scope: .item) }
+            return
+        }
         let spec = service.makeSpec(itemID: videoID, track: track, document: document, providerID: settings.providerID)
 
         // Two videos with the very same subtitles are one job for the engine. Let the other one
@@ -645,7 +679,8 @@ final class BatchTranslationCoordinator {
     // MARK: Screen awake
 
     /// The screen stays awake while a batch runs. The player sets the same flag for playback, so
-    /// it is re-asserted while the batch runs and only released when no player is open.
+    /// it is re-asserted while the batch runs and only released here when no player is open; an
+    /// open player sets it to its own state when the batch stops (`PlayerContentView`).
     private func updateKeepAwake() {
         if queue?.state == .running {
             guard keepAwakeTask == nil else { return }

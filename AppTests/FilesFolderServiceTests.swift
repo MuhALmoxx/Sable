@@ -309,6 +309,31 @@ final class FilesFolderServiceTests: XCTestCase {
         XCTAssertEqual(services.library.items.count, 1)
     }
 
+    /// The app became active a moment before the tapped file's URL arrived, so the folder is
+    /// already being scanned for another reason. The tapped video starts and no "Added…" message
+    /// is shown for it, exactly as when its own scan had found it.
+    @MainActor
+    func testAVideoOpenedWhileAnotherScanRunsStartsWithoutAnAddedMessage() async throws {
+        let folders = try makeFolders()
+        let services = try makeServices(folders)
+        let url = try write("Tapped.mkv", bytes: 100, in: folders.media)
+
+        let becameActive = Task { await services.filesFolder.rescan(services: services, reason: .becameActive) }
+        services.handleOpenedURL(url)
+        await waitUntil("the opened video plays") { services.playingItemID != nil }
+        await becameActive.value
+
+        XCTAssertEqual(services.library.items.map(\.fileName), ["Tapped.mkv"])
+        XCTAssertEqual(services.playingItemID, services.library.items.first?.id)
+        XCTAssertNil(services.banner, "a video opened from Files plays; it is not announced as added")
+        XCTAssertFalse(services.filesFolder.isScanning)
+
+        // Later scans announce new files as before.
+        try write("Dropped later.mkv", bytes: 120, in: folders.media)
+        await services.filesFolder.rescan(services: services, reason: .becameActive)
+        XCTAssertEqual(services.banner, "Added 1 video from the Sable folder.")
+    }
+
     func testPathsInsideTheFolder() {
         // Paths that do not exist (and cross no symbolic link), so only the path logic is tested.
         let folder = URL(fileURLWithPath: "/sable-nonexistent/Documents", isDirectory: true)
@@ -368,6 +393,51 @@ final class FilesFolderServiceTests: XCTestCase {
         XCTAssertFalse(fm.fileExists(atPath: again.path), "the private copy is discarded")
         XCTAssertFalse(fm.fileExists(atPath: folders.media.appendingPathComponent("Picked (2).mp4").path))
         XCTAssertEqual(services.banner, "“Picked” is already in your library.")
+    }
+
+    /// A watched video was deleted in the Files app, so its entry is kept as Missing. Importing
+    /// another video that happens to have the same file name must not land on that entry (and
+    /// inherit its position and subtitles); importing the same video again revives it.
+    @MainActor
+    func testAnImportNeverTakesOverTheMissingEntryOfAnotherVideo() async throws {
+        let folders = try makeFolders()
+        let services = try makeServices(folders)
+        let first = try write("video.mp4", bytes: 5000, in: folders.media)
+        await services.filesFolder.rescan(services: services, reason: .manual)
+        let filmA = try XCTUnwrap(services.library.items.first)
+        try services.library.updatePlayback(itemID: filmA.id) { $0.position = 1234 }
+        try fm.removeItem(at: first)
+        await services.filesFolder.rescan(services: services, reason: .becameActive)
+        XCTAssertEqual(services.filesFolder.missingItemIDs, [filmA.id])
+
+        // Another film under the same generic name.
+        let other = try write("video.mp4", bytes: 9999, in: folders.outside)
+        services.importVideos([other])
+        await waitUntil("the other film is imported", timeout: 60) {
+            services.library.items.count == 2 && !services.imports.hasActiveJobs
+        }
+        let filmB = try XCTUnwrap(services.library.items.first { $0.id != filmA.id })
+        XCTAssertEqual(filmB.fileName, "video (2).mp4")
+        XCTAssertEqual(filmB.fileSize, 9999)
+        XCTAssertEqual(filmB.playback.position, 0, "a different video starts from nothing")
+        XCTAssertEqual(services.library.item(id: filmA.id)?.fileName, "video.mp4")
+        XCTAssertEqual(services.library.item(id: filmA.id)?.playback.position, 1234)
+        await services.filesFolder.rescan(services: services, reason: .manual)
+        XCTAssertEqual(services.filesFolder.missingItemIDs, [filmA.id], "film A is still missing")
+
+        // Film A itself is imported again: its entry is back, with what it had.
+        let same = try write("video.mp4", bytes: 5000, in: folders.outside)
+        services.importVideos([same])
+        await waitUntil("film A is imported again", timeout: 60) {
+            !services.imports.hasActiveJobs && fm.fileExists(atPath: folders.media.appendingPathComponent("video.mp4").path)
+        }
+        await services.filesFolder.rescan(services: services, reason: .manual)
+        XCTAssertEqual(services.library.items.count, 2)
+        XCTAssertEqual(services.filesFolder.missingItemIDs, [])
+        XCTAssertEqual(services.library.item(id: filmA.id)?.playback.position, 1234)
+        // (The about file is there too: the folder was empty for a moment after the deletion.)
+        XCTAssertEqual(try fm.contentsOfDirectory(atPath: folders.media.path).filter { $0.hasSuffix(".mp4") }.sorted(),
+                       ["video (2).mp4", "video.mp4"])
     }
 
     // MARK: Show in Files

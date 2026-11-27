@@ -101,7 +101,8 @@ Sable keeps its videos in a folder you can see and fill yourself: open the **Fil
 - **Add videos:** copy or move video files into that folder. Sub-folders work too (one per show,
   for example). The videos are in Sable's library when you open Sable or come back to it; pull down
   on the library to look again. They are played where they are; nothing is copied. A file that is
-  still being copied appears once the copy has finished.
+  still being copied appears once the copy has finished. Videos count as added when Sable finds
+  them, so new ones are first under *Recently added*.
 - **Subtitles:** a subtitle file next to a video, named like it, is attached by itself. For
   `Episode 01.mkv` that is `Episode 01.srt`, `Episode 01.en.srt`, `Episode 01.ar.ass` or
   `Episode 01_English.srt`. Sable works on its own copy; your file is not changed.
@@ -118,7 +119,8 @@ Sable keeps its videos in a folder you can see and fill yourself: open the **Fil
   when there is something in it. Settings › Storage has **Show in Files**.
 
 Not picked up: hidden files, files that are not videos, and folders more than 8 levels deep.
-This was verified on the simulator in CI ([docs/TESTING.md](docs/TESTING.md)), not on a physical
+This is covered by simulator tests in CI ([docs/TESTING.md](docs/TESTING.md)); the check that the
+Files app itself lists the folder is best effort there. None of it has been tested on a physical
 iPhone.
 
 ## Screenshots
@@ -290,14 +292,15 @@ While it works:
 - Videos that already have an Arabic translation are skipped. Turn **Skip videos that already have
   an Arabic translation** off to translate them again.
 - If Sable is closed in the middle, the batch is still there at the next start, paused. With Claude
-  or the ChatGPT plan, **Resume** shows the confirmation again first.
+  or the ChatGPT plan, **Resume** shows the confirmation again first, and so does **Retry** for a
+  video that no confirmation has shown since then (also after you change the model).
 
 Each video's Arabic track is saved like a single translation and appears in its subtitles menu.
 The original subtitles and their timestamps are not changed, and a video that is playing keeps the
 track it shows. One video is translated at a time with Apple on-device and the ChatGPT plan, two
 with Claude.
 
-This was verified on the simulator in CI with the offline mock provider. It has not been run on a
+This is covered by simulator tests in CI with the offline mock provider. It has not been run on a
 physical iPhone, and no batch has been sent to Claude or ChatGPT.
 
 ## Timing & guided sync

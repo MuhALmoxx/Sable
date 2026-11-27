@@ -139,10 +139,16 @@ final class ImportCoordinator {
                 setPhase(jobID, .failed(message))
                 return
             }
+            // A name that an entry of another size has belongs to a different video (its file
+            // may be gone for now): the import must not land on it and inherit that entry.
+            // The same video coming back (same name, same size) still revives its entry.
+            let incomingSize = ((try? url.resourceValues(forKeys: [.fileSizeKey]))?.fileSize).map { Int64($0) }
+            let reservedNames = Set(services.library.items.filter { $0.fileSize != incomingSize }.map(\.fileName))
             let transferred: LibraryStore.TransferredFile
             do {
                 transferred = try await Task.detached(priority: .userInitiated) {
-                    try LibraryStore.transferFile(from: url, toDirectory: mediaDirectory, copy: copy)
+                    try LibraryStore.transferFile(from: url, toDirectory: mediaDirectory, copy: copy,
+                                                  reservedNames: reservedNames)
                 }.value
             } catch {
                 ImportPaths.discardInboxCopy(url)

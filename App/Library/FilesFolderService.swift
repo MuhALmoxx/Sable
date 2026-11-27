@@ -57,6 +57,9 @@ final class FilesFolderService {
     @ObservationIgnored private var migratedThisLaunch = false
     @ObservationIgnored private var scanTask: Task<Void, Never>?
     @ObservationIgnored private var followUpReason: RescanReason?
+    /// `rescan(reason: .openedInPlace)` calls that have not returned yet. While there is one, no
+    /// pass waits for imports and no "Added…" message is shown: the tapped video should start.
+    @ObservationIgnored private var inPlaceOpensWaiting = 0
     @ObservationIgnored private var debounceTask: Task<Void, Never>?
     @ObservationIgnored private var pendingTask: Task<Void, Never>?
     @ObservationIgnored private var monitor: DispatchSourceFileSystemObject?
@@ -105,6 +108,8 @@ final class FilesFolderService {
     /// a scan runs share one follow-up pass and return when it has finished, so a caller always
     /// gets a pass that started after its call.
     func rescan(services: AppServices, reason: RescanReason) async {
+        if reason == .openedInPlace { inPlaceOpensWaiting += 1 }
+        defer { if reason == .openedInPlace { inPlaceOpensWaiting -= 1 } }
         if let running = scanTask {
             followUpReason = reason
             await running.value
@@ -129,7 +134,8 @@ final class FilesFolderService {
     }
 
     private func performPass(services: AppServices, reason: RescanReason) async {
-        // A video tapped in the Files app should start now, not after someone else's import.
+        // A video tapped in the Files app should start now, not after someone else's import
+        // (`waitForImports` also gives up as soon as such a request is waiting on this pass).
         if reason != .openedInPlace { await waitForImports(services) }
         let library = services.library
         loadLedgerIfNeeded(for: library)
@@ -180,7 +186,7 @@ final class FilesFolderService {
     /// is the better place for the news: wait for the queue, though not forever.
     private func waitForImports(_ services: AppServices) async {
         var waited: TimeInterval = 0
-        while services.imports.hasActiveJobs, waited < Self.importWaitLimit {
+        while services.imports.hasActiveJobs, inPlaceOpensWaiting == 0, waited < Self.importWaitLimit {
             try? await Task.sleep(for: .milliseconds(250))
             waited += 0.25
         }
@@ -188,8 +194,9 @@ final class FilesFolderService {
 
     private func announce(_ result: MediaReconcileResult, reason: RescanReason, services: AppServices) {
         let count = result.added.count
-        // A video opened from the Files app starts playing: no message needed.
-        guard count > 0, reason != .openedInPlace else { return }
+        // A video opened from the Files app starts playing: no message needed (also not from a
+        // pass another reason started and the open is waiting on).
+        guard count > 0, reason != .openedInPlace, inPlaceOpensWaiting == 0 else { return }
         // The scan right after an older library was moved into the folder is not news, and a
         // launch scan must not cover a message about the library itself.
         if reason == .launch, migratedThisLaunch || services.banner != nil { return }

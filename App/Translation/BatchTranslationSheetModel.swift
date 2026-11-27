@@ -91,7 +91,8 @@ final class BatchTranslationSheetModel {
     // MARK: What the sheet shows
 
     /// A batch was started from this sheet (its queue is not the one that existed before).
-    private var batchStarted: Bool {
+    /// "View current batch" leaves the review without starting one.
+    var batchStarted: Bool {
         guard didRequestStart, let id = coordinator.queue?.id else { return false }
         return id != previousQueueID
     }

@@ -33,15 +33,17 @@ only lists an app folder under "On My iPhone" when Documents contains something.
   Nothing is ever deleted by the migration, and it is safe to interrupt and re-run.
 - **Rescan** runs at launch, every time the app becomes active, on pull-to-refresh in the library,
   and (debounced ~1 s) when the Documents folder itself changes while Sable is open.
-  - New video files → added (title from the file name, `addedAt` = file creation date), then the
-    usual duration/thumbnail work. Banner: “Added 3 videos from the Sable folder.” (singular form
-    for one). No banner for the very first migration.
+  - New video files → added (title from the file name, `addedAt` = the time of the scan that
+    found them, so newly dropped files sort first under "Recently added"; entries of the migrated
+    library keep their `addedAt`), then the usual duration/thumbnail work. Banner: “Added 3 videos
+    from the Sable folder.” (singular form for one). No banner for the very first migration.
   - Files still being copied (modified in the last 3 s) are left for the next pass; while any are
     pending the service schedules another pass in ~3 s.
   - A file that was renamed or moved inside the folder keeps its library entry (same id, playback
     position, subtitles, translations, timing): a missing entry and a new file with the same byte
-    size and extension, when that pairing is unique, are the same video. If the entry still had its
-    automatic title (derived from the old file name) the title follows the new name.
+    size and extension, when that pairing is unique, are the same video; when several share a
+    size, the one with the same file name (if that is unique on both sides). If the entry still had
+    its automatic title (derived from the old file name) the title follows the new name.
   - A file that is gone: entries with nothing worth keeping (never played, no attached subtitles,
     no translations) are dropped silently; other entries stay in the library marked **Missing**
     (dimmed row/card, tag “Missing”, play shows the existing “file is missing” banner; Remove still
@@ -88,6 +90,14 @@ only lists an app folder under "On My iPhone" when Documents contains something.
   existing entry) so an import and a rescan can never produce two entries for one file.
 - `LibraryFileNaming.sidecarSubtitles(forVideo:among:)` (pure) implements the matching rule above.
 - Storage: `measureStorage` counts the custom media directory as `media`.
+- Also built (additive): `registerExistingVideo(relativePath:)` (an entry for a file already in the
+  folder; never copies or deletes it), `MediaScanOptions` and the defaulted `options:` / `keeping:`
+  parameters of the scan and reconcile, `MediaReconcileResult.isComplete`, the sidecar helpers
+  (`sidecarAssignments`, `SidecarLedger`, `SidecarMatch`, `attachSidecar`, the optional
+  `ExternalSubtitleRef.sidecarPath`), `writeNoteIfDirectoryIsEmpty`,
+  `LibraryFileNaming.relativePath(ofPath:insideDirectoryPath:)`, and `transferFile(…reservedNames:)`
+  (an import never lands on the file name of another video's entry whose file is gone).
+- `remove(itemID:)` only ever deletes one file (or link) inside the media folder.
 
 ### App
 - `AppServices.init(root:mediaDirectory:)`; `defaultMediaDirectory` = Documents.
@@ -97,18 +107,21 @@ only lists an app folder under "On My iPhone" when Documents contains something.
 - `FilesFolderService` (`@Observable @MainActor`, `App/Library/FilesFolderService.swift`):
   `func start(services:)` (seed the about file, migrate, first scan, start the folder monitor),
   `func rescan(services:reason:) async` (coalesces concurrent calls; waits while imports are
-  running), `private(set) var missingItemIDs: Set<UUID>`, `private(set) var isScanning: Bool`,
-  `func openInFiles(services:)`. Reasons: `.launch, .becameActive, .manual, .folderChanged, .openedInPlace`.
+  running, at most 30 s, and not at all while a video opened in place is waiting),
+  `private(set) var missingItemIDs: Set<UUID>`, `private(set) var isScanning: Bool`,
+  `func openInFiles(services:)`. Reasons (`FilesFolderService.RescanReason`): `.launch,
+  .becameActive, .manual, .folderChanged, .openedInPlace`.
 - UI-test hooks (`UITestSupport`, DEBUG only): the file-system reset also empties Documents;
   `-seedFilesFolder` copies fixtures into Documents before the services start:
   `Dropped Clip.mkv` (night-roof.mkv), `Dropped Clip.en.srt` (night-roof.late.en.srt) and
-  `Season 1/Episode 02.mp4` (night-roof.mp4).
+  `Season 1/Episode 02.mp4` (night-roof.mp4): two videos and one sidecar subtitle.
 
 ## Part 2 — Batch translation
 
 ### Behaviour
-- The library gets a **Select** mode (button in the header; also “Select” in an item's context
-  menu). Tapping rows/cards toggles a check; a bottom bar shows “N selected”, **Select all**,
+- The library gets a **Select** mode (button in the search row next to Sort, where it turns into
+  Done: a fourth control does not fit the header row; also “Select” in an item's context menu).
+  Tapping rows/cards toggles a check; a bottom bar shows “N selected”, **Select all**,
   **Translate…** and **Done**. Missing videos cannot be selected.
 - **Translate…** opens the batch sheet for the selected videos:
   1. *Review*: one row per video with the subtitle track Sable will translate — chosen with the
@@ -135,7 +148,8 @@ only lists an app folder under "On My iPhone" when Documents contains something.
   redoing finished videos; **Retry failed** re-queues only failed ones. A failure in one video
   never stops the others. Account-level problems (plan limit reached, sign-in required, missing or
   invalid key, quota) pause the whole batch with the same message and action the single sheet
-  shows, instead of failing every remaining video.
+  shows, instead of failing every remaining video. So does the second service failure in a row
+  (network, rate limit, 5xx, provider unavailable): the first one only fails its own video.
 - One video at a time for Apple on-device and ChatGPT plan, two for Claude and the mock.
 - Results are saved exactly like single translations (`library.saveTranslation`), so each video's
   Arabic track is ready in the player; original subtitle files and timestamps are untouched.
@@ -148,7 +162,9 @@ only lists an app folder under "On My iPhone" when Documents contains something.
   awake. The sheet says “Keep Sable open while translating.”
 - The batch is saved (`batch.json` next to library.json) after every state change. After a
   relaunch an unfinished batch is offered in the strip (“Batch paused · 5 left — Resume”); paid /
-  plan providers ask for confirmation again before sending anything.
+  plan providers ask for confirmation again before sending anything. A confirmation covers the
+  videos whose totals it showed, in this launch and with the current model: Resume and Retry ask
+  again for any other video, and nothing is sent for a video that was in no confirmation.
 - Starting a second batch while one is unfinished asks to replace it (finished videos keep their
   translations).
 
@@ -193,10 +209,11 @@ confirmation says the file is deleted from the Sable folder in Files.
 - `AppTests` (simulator): FilesFolderService on a temporary root/media pair; the batch coordinator
   with the mock provider (two videos done; one failing video does not stop the other; cancel then
   resume; skip existing).
-- `UITests`: `FilesFolderUITests` (seeded folder → three entries incl. the sub-folder one; the
+- `UITests`: `FilesFolderUITests` (seeded folder → two entries incl. the sub-folder one; the
   sidecar English subtitle is offered in the player; pull-to-refresh keeps them; a best-effort
   check that the Files app lists “Sable” under On My iPhone, skipped — not failed — when the Files
   UI cannot be driven) and `BatchTranslationUITests` (select two seeded videos → Translate all
   with the mock → both Done → the Arabic track is selectable in the player; a second batch skips
   both).
-- Never claim device testing: the docs say these were verified on the simulator in CI only.
+- Never claim device testing: the docs say these are covered by simulator tests in CI only (and
+  only where a test exists), and that nothing was tested on a physical iPhone.

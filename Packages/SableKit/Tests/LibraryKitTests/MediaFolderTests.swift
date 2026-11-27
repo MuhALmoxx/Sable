@@ -149,6 +149,201 @@ final class MediaFolderTests: XCTestCase {
         XCTAssertEqual(store.items.map(\.fileName), ["Show/Season 1/Ep 02.mkv"])
     }
 
+    /// An entry's name can be damaged (a broken or hand-edited library.json). Removing such an
+    /// entry takes the entry away and nothing else: not the folder, not a sub-folder, nothing
+    /// outside the folder.
+    func testRemovingAnEntryWithADamagedNameDeletesNoFolderAndNothingOutside() throws {
+        let precious = base.appendingPathComponent("Preferences/precious.plist")
+        try fm.createDirectory(at: precious.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try Data("x".utf8).write(to: precious)
+        try write("Keep.mkv")
+        try write("Season 1/Ep 01.mkv")
+        let damagedNames = ["", ".", "..", "../Preferences/precious.plist", "../Preferences", "Season 1", "Season 1/",
+                            "Season 1/../Keep.mkv", "/Keep.mkv"]
+        let writer = try makeStore()
+        let damaged = try damagedNames.map { try writer.registerImportedVideo(.init(fileName: $0, fileSize: 1024)) }
+        XCTAssertEqual(Set(damaged.map(\.id)).count, damagedNames.count)
+
+        // As a launch finds them in library.json.
+        let store = try makeStore()
+        XCTAssertEqual(store.items.map(\.fileName), damagedNames)
+        for item in damaged { try store.remove(itemID: item.id) }
+        XCTAssertEqual(store.items, [])
+        XCTAssertTrue(exists(media))
+        XCTAssertTrue(exists(media.appendingPathComponent("Keep.mkv")))
+        XCTAssertTrue(exists(media.appendingPathComponent("Season 1/Ep 01.mkv")))
+        XCTAssertTrue(exists(precious))
+        XCTAssertEqual(try makeStore().items, [], "the entries themselves are gone")
+
+        // The names of the files the library made for the entry can be damaged the same way.
+        let bystanders = try makeBystanders(in: store)
+        for (offset, name) in damagedOwnedNames.enumerated() {
+            let item = try addEntry("Damaged \(offset).mkv", ownedFilesNamed: name, to: try makeStore())
+            let reopened = try makeStore()
+            XCTAssertEqual(reopened.item(id: item.id)?.thumbnailFileName, name)
+            try reopened.remove(itemID: item.id)
+            XCTAssertNil(reopened.item(id: item.id))
+            XCTAssertFalse(exists(media.appendingPathComponent("Damaged \(offset).mkv")), "the video is deleted as always")
+            assertIntact(bystanders, "removing an entry with files named \(name.debugDescription)")
+        }
+        XCTAssertEqual(try makeStore().items.map(\.fileName), ["Bystander.mkv"])
+    }
+
+    /// What a damaged library.json can carry where the library expects the plain name of a file
+    /// it made in Subtitles/ or Thumbnails/.
+    private let damagedOwnedNames = ["", ".", "..", "../library.json", "../Subtitles", "../Thumbnails",
+                                     "../../../Preferences/precious.plist", "../../../Preferences", "Nested", "Nested/",
+                                     "Nested/inner.json", "/library.json"]
+
+    /// Everything an entry with damaged names must leave alone: library.json, the store's folders
+    /// and a folder inside each, another video with its thumbnail, attached subtitle and saved
+    /// translation, and a file outside the library altogether.
+    private func makeBystanders(in store: LibraryStore) throws -> [URL] {
+        let precious = base.appendingPathComponent("Preferences/precious.plist")
+        try fm.createDirectory(at: precious.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try Data("x".utf8).write(to: precious)
+        let video = try write("Bystander.mkv", bytes: 2222)
+        let item = try store.registerExistingVideo(relativePath: "Bystander.mkv")
+        let subtitle = try write("mine.en.srt", in: outside, contents: Data(sampleSRT.utf8))
+        let attached = try store.attachSubtitle(from: subtitle, to: item.id, copy: true)
+        let translation = try store.saveTranslation(arabicDocument(), sourceTrackID: attached.id, providerID: "p", modelID: nil,
+                                                    to: item.id)
+        let thumbnail = store.thumbnailsDirectory.appendingPathComponent("\(item.id.uuidString).jpg")
+        try Data([0xFF, 0xD8]).write(to: thumbnail)
+        var withThumbnail = try XCTUnwrap(store.item(id: item.id))
+        withThumbnail.thumbnailFileName = thumbnail.lastPathComponent
+        try store.update(withThumbnail)
+
+        var urls = [store.libraryFileURL, store.subtitlesDirectory, store.thumbnailsDirectory, precious, video,
+                    store.subtitleURL(for: attached), store.translationURL(for: translation), thumbnail]
+        for directory in [store.subtitlesDirectory, store.thumbnailsDirectory] {
+            let inner = directory.appendingPathComponent("Nested/inner.json")
+            try fm.createDirectory(at: inner.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try Data("{}".utf8).write(to: inner)
+            urls.append(inner)
+        }
+        return urls
+    }
+
+    private func assertIntact(_ urls: [URL], _ context: String, file: StaticString = #filePath, line: UInt = #line) {
+        for url in urls { XCTAssertTrue(exists(url), "\(context): \(url.path) is gone", file: file, line: line) }
+    }
+
+    /// A video in the folder whose entry records `name` for its thumbnail, its subtitle and (unless
+    /// `sidecarOnly`: an entry a rescan may drop) its translation.
+    private func addEntry(_ fileName: String, ownedFilesNamed name: String, sidecarOnly: Bool = false,
+                          to store: LibraryStore) throws -> MediaItem {
+        try write(fileName)
+        var item = try store.registerExistingVideo(relativePath: fileName)
+        item.thumbnailFileName = name
+        item.externalSubtitles = [ExternalSubtitleRef(id: "ext:\(UUID().uuidString)", fileName: name, displayName: "Damaged",
+                                                      language: .english, format: .srt, addedAt: clock,
+                                                      sidecarPath: sidecarOnly ? "Damaged.en.srt" : nil)]
+        if !sidecarOnly {
+            item.translatedSubtitles = [TranslatedSubtitleRef(
+                id: SubtitleTrackDescriptor.translatedID(target: .arabic, sourceTrackID: "emb:mkv:4"), sourceTrackID: "emb:mkv:4",
+                language: .arabic, providerID: "p", modelID: nil, fileName: name, createdAt: clock)]
+        }
+        try store.update(item)
+        return item
+    }
+
+    /// The same damaged names on every other way the library deletes a file of its own: a subtitle
+    /// or a translation removed by hand, a translation saved again, an entry a rescan drops, a
+    /// video whose file changed.
+    func testDamagedSubtitleTranslationAndThumbnailNamesNeverDeleteAnythingElse() throws {
+        let store = try makeStore()
+        let bystanders = try makeBystanders(in: store)
+        for (offset, name) in damagedOwnedNames.enumerated() {
+            let context = "files named \(name.debugDescription)"
+
+            let edited = try addEntry("Edited \(offset).mkv", ownedFilesNamed: name, to: store)
+            try store.removeSubtitle(id: edited.externalSubtitles[0].id, from: edited.id)
+            assertIntact(bystanders, "removing a subtitle, \(context)")
+            try store.removeTranslation(id: edited.translatedSubtitles[0].id, from: edited.id)
+            assertIntact(bystanders, "removing a translation, \(context)")
+            XCTAssertEqual(store.item(id: edited.id)?.externalSubtitles, [])
+            XCTAssertEqual(store.item(id: edited.id)?.translatedSubtitles, [])
+
+            let again = try addEntry("Again \(offset).mkv", ownedFilesNamed: name, to: store)
+            let saved = try store.saveTranslation(arabicDocument(), sourceTrackID: "emb:mkv:4", providerID: "p", modelID: nil,
+                                                  to: again.id)
+            XCTAssertEqual(store.item(id: again.id)?.translatedSubtitles, [saved], "the damaged ref is replaced")
+            XCTAssertTrue(exists(store.translationURL(for: saved)), "saving a translation again, \(context)")
+            assertIntact(bystanders, "saving a translation again, \(context)")
+
+            let pruned = try addEntry("Pruned \(offset).mkv", ownedFilesNamed: name, sidecarOnly: true, to: store)
+            try fm.removeItem(at: media.appendingPathComponent("Pruned \(offset).mkv"))
+            let resized = try addEntry("Resized \(offset).mkv", ownedFilesNamed: name, to: store)
+            try write("Resized \(offset).mkv", bytes: 9000)
+            let result = rescan(store)
+            XCTAssertEqual(result.removed.map(\.id), [pruned.id])
+            XCTAssertEqual(result.resized, [resized.id])
+            assertIntact(bystanders, "a rescan dropping one entry and refreshing another, \(context)")
+        }
+    }
+
+    /// The check is on the name and on what is there, nothing more: a file of the library's own is
+    /// deleted under any plain name, and a link without what it points to.
+    func testOwnedFilesWithPlainNamesAreDeletedAndALinkWithoutItsTarget() throws {
+        let store = try makeStore()
+        let bystanders = try makeBystanders(in: store)
+        let target = try write("Their subtitle.srt", in: outside, contents: Data(sampleSRT.utf8))
+        for (offset, name) in ["...", "..srt", "ترجمة (2).srt", "Linked.srt"].enumerated() {
+            let item = try addEntry("Plain \(offset).mkv", ownedFilesNamed: name, to: store)
+            let owned = [store.subtitlesDirectory.appendingPathComponent(name), store.thumbnailsDirectory.appendingPathComponent(name)]
+            for url in owned {
+                if name == "Linked.srt" {
+                    try fm.createSymbolicLink(atPath: url.path, withDestinationPath: target.path)
+                } else {
+                    try Data(sampleSRT.utf8).write(to: url)
+                }
+            }
+            try store.remove(itemID: item.id)
+            for url in owned {
+                XCTAssertNil(try? fm.attributesOfItem(atPath: url.path), "\(name): \(url.path) is still there")
+            }
+        }
+        XCTAssertTrue(exists(target))
+
+        // A translation saved again under another file name takes the place of the old file.
+        let item = try addEntry("Old name.mkv", ownedFilesNamed: "old-name.json", to: store)
+        let old = store.subtitlesDirectory.appendingPathComponent("old-name.json")
+        try Data("{}".utf8).write(to: old)
+        let saved = try store.saveTranslation(arabicDocument(), sourceTrackID: "emb:mkv:4", providerID: "p", modelID: nil, to: item.id)
+        XCTAssertFalse(exists(old))
+        XCTAssertTrue(exists(store.translationURL(for: saved)))
+        try store.removeTranslation(id: saved.id, from: item.id)
+        XCTAssertFalse(exists(store.translationURL(for: saved)))
+        assertIntact(bystanders, "plain names")
+    }
+
+    func testRemovingAnEntryWhoseNameIsNowAFolderKeepsTheFolder() throws {
+        let store = try makeStore()
+        let url = try write("Trip.mov", bytes: 3000)
+        rescan(store)
+        let trip = try entry(store, "Trip.mov")
+        try store.updatePlayback(itemID: trip.id) { $0.position = 9 }
+        try fm.removeItem(at: url)
+        XCTAssertEqual(rescan(store).missing, [trip.id])
+
+        // The person makes a folder with the deleted video's name and puts another video in it.
+        try write("Trip.mov/Day 1.mkv", bytes: 4000)
+        rescan(store)
+        try store.remove(itemID: trip.id)
+        XCTAssertTrue(exists(media.appendingPathComponent("Trip.mov/Day 1.mkv")), "a folder is never deleted with an entry")
+        XCTAssertEqual(store.items.map(\.fileName), ["Trip.mov/Day 1.mkv"])
+    }
+
+    func testRemoveStillDeletesAVideoWaitingInTheLegacyFolder() throws {
+        let old = try makeLegacyLibrary([("Old.mkv", 700)])
+        let store = try makeStore()
+        XCTAssertTrue(exists(legacy.appendingPathComponent("Old.mkv")))
+        try store.remove(itemID: old[0].id)
+        XCTAssertFalse(exists(legacy.appendingPathComponent("Old.mkv")))
+        XCTAssertEqual(store.items, [])
+    }
+
     // MARK: Scan
 
     func testScanListsVideosAndSubtitlesWithRelativePaths() throws {
@@ -276,9 +471,10 @@ final class MediaFolderTests: XCTestCase {
 
     // MARK: Reconcile — added
 
-    func testNewFilesAreAddedWithTitleSizeAndCreationDate() throws {
+    func testNewFilesAreAddedWithTitleSizeAndTheTimeOfTheScan() throws {
         let store = try makeStore()
-        let top = try write("The.Night_Roof.2024.mkv", bytes: 4096)
+        // Backdated by a day: a file's own dates say nothing about when Sable first saw it.
+        try write("The.Night_Roof.2024.mkv", bytes: 4096, age: 86_400)
         try write("Show/Ep 01.mp4", bytes: 512)
 
         let result = rescan(store)
@@ -294,15 +490,25 @@ final class MediaFolderTests: XCTestCase {
         XCTAssertEqual(item.fileSize, 4096)
         XCTAssertNil(item.duration)
         XCTAssertNil(item.lastPlayedAt)
-        let attributes = try fm.attributesOfItem(atPath: top.path)
-        let expectedDate = (attributes[.creationDate] as? Date) ?? (attributes[.modificationDate] as? Date)
-        XCTAssertEqual(item.addedAt, expectedDate, "addedAt is the file's creation date (modification date where there is none)")
+        XCTAssertEqual(item.addedAt, clock, "addedAt is the time of the scan that found the file, not a date of the file")
+        XCTAssertEqual(try entry(store, "Show/Ep 01.mp4").addedAt, clock, "files found by one scan share its time")
         XCTAssertEqual(try entry(store, "Show/Ep 01.mp4").title, "Ep 01", "the title comes from the file name, not the folder")
 
         // Saved: a fresh store knows them, and scanning again changes nothing.
         let reopened = try makeStore()
         XCTAssertEqual(reopened.items, store.items)
         XCTAssertFalse(rescan(reopened).changedLibrary)
+
+        // A file dropped later is found by a later scan and sorts first under "Recently added",
+        // although the file itself is older than the others.
+        let firstScan = clock
+        clock = clock.addingTimeInterval(600)
+        try write("An Old Recording.mkv", bytes: 300, age: 30 * 86_400)
+        XCTAssertEqual(rescan(store).added.map(\.fileName), ["An Old Recording.mkv"])
+        XCTAssertEqual(try entry(store, "An Old Recording.mkv").addedAt, clock)
+        XCTAssertEqual(try entry(store, "The.Night_Roof.2024.mkv").addedAt, firstScan, "known entries keep their date")
+        XCTAssertEqual(LibraryQuery.sorted(store.items, by: .recentlyAdded).map(\.fileName),
+                       ["An Old Recording.mkv", "Show/Ep 01.mp4", "The.Night_Roof.2024.mkv"])
     }
 
     func testFilesStillBeingCopiedAreAddedOnALaterPass() throws {
@@ -374,6 +580,59 @@ final class MediaFolderTests: XCTestCase {
         XCTAssertTrue(exists(media.appendingPathComponent("dropped.mkv")))
     }
 
+    /// The names an import keeps free (what the app passes as `reservedNames`): those of entries
+    /// whose recorded size says they are another video than the incoming file.
+    private func namesOfOtherVideos(in store: LibraryStore, than incoming: URL) -> Set<String> {
+        let size = ((try? fm.attributesOfItem(atPath: incoming.path))?[.size] as? NSNumber)?.int64Value
+        return Set(store.items.filter { $0.fileSize != size }.map(\.fileName))
+    }
+
+    func testAnImportNeverTakesOverTheMissingEntryOfAnotherVideo() throws {
+        let store = try makeStore()
+        let first = try write("video.mp4", bytes: 5000)
+        rescan(store)
+        let filmA = try entry(store, "video.mp4")
+        try store.updatePlayback(itemID: filmA.id) { $0.position = 1234 }
+        try fm.removeItem(at: first)
+        XCTAssertEqual(rescan(store).missing, [filmA.id])
+
+        // Another film with the same generic name is imported: it gets its own name and entry.
+        let other = try write("video.mp4", bytes: 9999, in: outside)
+        let placed = try LibraryStore.transferFile(from: other, toDirectory: store.mediaDirectory, copy: false,
+                                                   reservedNames: namesOfOtherVideos(in: store, than: other))
+        XCTAssertEqual(placed.fileName, "video (2).mp4")
+        let filmB = try store.registerImportedVideo(placed, originalFileName: "video.mp4")
+        XCTAssertNotEqual(filmB.id, filmA.id)
+        XCTAssertEqual(filmB.playback.position, 0)
+        XCTAssertEqual(filmB.title, "video")
+        let afterOther = rescan(store)
+        XCTAssertFalse(afterOther.changedLibrary)
+        XCTAssertEqual(afterOther.missing, [filmA.id], "film A is still missing, with what it had")
+        XCTAssertEqual(store.item(id: filmA.id)?.playback.position, 1234)
+
+        // Film A itself comes back through an import (same name, same size): its entry revives.
+        let same = try write("video.mp4", bytes: 5000, in: outside)
+        let placedSame = try LibraryStore.transferFile(from: same, toDirectory: store.mediaDirectory, copy: false,
+                                                       reservedNames: namesOfOtherVideos(in: store, than: same))
+        XCTAssertEqual(placedSame.fileName, "video.mp4")
+        XCTAssertEqual(try store.registerImportedVideo(placedSame, originalFileName: "video.mp4").id, filmA.id)
+        let afterSame = rescan(store)
+        XCTAssertFalse(afterSame.changedLibrary)
+        XCTAssertEqual(afterSame.missing, [])
+        XCTAssertEqual(store.items.count, 2)
+    }
+
+    func testReservedNamesCountAsTakenAndTheDefaultReservesNothing() throws {
+        let store = try makeStore()
+        try write("clip.mkv", bytes: 10)
+        let source = try write("clip.mkv", bytes: 20, in: outside)
+        XCTAssertEqual(try LibraryStore.transferFile(from: source, toDirectory: store.mediaDirectory, copy: true).fileName,
+                       "clip (2).mkv")
+        XCTAssertEqual(try LibraryStore.transferFile(from: source, toDirectory: store.mediaDirectory, copy: true,
+                                                     reservedNames: ["clip (3).mkv"]).fileName, "clip (4).mkv")
+        XCTAssertFalse(exists(media.appendingPathComponent("clip (3).mkv")), "a reserved name is only kept free")
+    }
+
     func testRegisterExistingVideoAddsAnEntryInPlace() throws {
         let store = try makeStore()
         let url = try write("Show/Ep 03.mkv", bytes: 321)
@@ -383,6 +642,7 @@ final class MediaFolderTests: XCTestCase {
         XCTAssertEqual(item.fileName, "Show/Ep 03.mkv")
         XCTAssertEqual(item.title, "Ep 03")
         XCTAssertEqual(item.fileSize, 321)
+        XCTAssertEqual(item.addedAt, clock, "registered now, like a file a rescan finds")
         XCTAssertEqual(try store.registerExistingVideo(relativePath: "Show/Ep 03.mkv").id, item.id)
         XCTAssertEqual(store.items.count, 1)
         XCTAssertEqual(try Data(contentsOf: url), before, "the file is used where it is")
@@ -441,6 +701,39 @@ final class MediaFolderTests: XCTestCase {
         XCTAssertFalse(exists(store.thumbnailsDirectory.appendingPathComponent(thumbName)))
         XCTAssertFalse(exists(extracted))
         XCTAssertEqual(try makeStore().items.map(\.fileName), ["Keep.mkv"], "the removal is saved")
+    }
+
+    func testPruningAndResizingDeleteExactlyTheirOwnThumbnails() throws {
+        let store = try makeStore()
+        let names = ["Ep 01.mkv", "Ep 02.mkv", "Ep 03.mkv", "Kept.mkv", "Replaced.mkv"]
+        for (offset, name) in names.enumerated() { try write(name, bytes: 500 + offset) }
+        rescan(store)
+        // Per video: the thumbnail on record and one written under its id but not recorded yet.
+        var thumbnails: [String: [URL]] = [:]
+        for name in names {
+            var item = try entry(store, name)
+            let recorded = store.thumbnailsDirectory.appendingPathComponent("\(item.id.uuidString).jpg")
+            let unrecorded = store.thumbnailsDirectory.appendingPathComponent("\(item.id.uuidString)-poster.jpg")
+            try Data([0xFF, 0xD8]).write(to: recorded)
+            try Data([0xFF, 0xD8]).write(to: unrecorded)
+            item.thumbnailFileName = recorded.lastPathComponent
+            try store.update(item)
+            thumbnails[name] = [recorded, unrecorded]
+        }
+        let stray = store.thumbnailsDirectory.appendingPathComponent("not-an-id.jpg")
+        try Data([0xFF, 0xD8]).write(to: stray)
+
+        for name in names.prefix(3) { try fm.removeItem(at: media.appendingPathComponent(name)) }
+        try write("Replaced.mkv", bytes: 9000)
+        let result = rescan(store)
+        XCTAssertEqual(result.removed.map(\.fileName), ["Ep 01.mkv", "Ep 02.mkv", "Ep 03.mkv"])
+        XCTAssertEqual(result.resized.count, 1)
+        for name in ["Ep 01.mkv", "Ep 02.mkv", "Ep 03.mkv", "Replaced.mkv"] {
+            for url in thumbnails[name] ?? [] { XCTAssertFalse(exists(url), "\(name): \(url.lastPathComponent)") }
+        }
+        for url in thumbnails["Kept.mkv"] ?? [] { XCTAssertTrue(exists(url), "an untouched video keeps its thumbnails") }
+        XCTAssertTrue(exists(stray))
+        XCTAssertEqual(thumbnails.count, 5)
     }
 
     func testEntriesWorthKeepingStayAsMissingAndRevive() throws {
@@ -632,6 +925,65 @@ final class MediaFolderTests: XCTestCase {
         XCTAssertEqual(result.relinked, [])
         XCTAssertEqual(result.added.map(\.fileName), ["Copy 1.mkv", "Copy 2.mkv"])
         XCTAssertEqual(result.missing, [original.id])
+    }
+
+    func testARenamedFolderOfEqualSizedVideosKeepsEveryEntry() throws {
+        let store = try makeStore()
+        try write("S1/Ep 01.mkv", bytes: 4000)
+        try write("S1/Ep 02.mkv", bytes: 4000)
+        try write("S1/Ep 03.mkv", bytes: 5000)
+        rescan(store)
+        var positions: [UUID: TimeInterval] = [:]
+        var names: [UUID: String] = [:]
+        for (offset, item) in store.items.enumerated() {
+            try store.updatePlayback(itemID: item.id) { $0.position = TimeInterval(offset + 1) }
+            positions[item.id] = TimeInterval(offset + 1)
+            names[item.id] = (item.fileName as NSString).lastPathComponent
+        }
+        try fm.moveItem(at: media.appendingPathComponent("S1"), to: media.appendingPathComponent("Season 1"))
+
+        let result = rescan(store)
+        XCTAssertEqual(result.relinked.count, 3, "two share a size: their file names tell them apart")
+        XCTAssertEqual(result.missing, [])
+        XCTAssertEqual(result.added, [])
+        XCTAssertEqual(store.items.count, 3)
+        for item in store.items {
+            XCTAssertEqual(item.fileName, "Season 1/" + (names[item.id] ?? "?"))
+            XCTAssertEqual(item.playback.position, positions[item.id])
+        }
+    }
+
+    func testAMovedVideoFollowsItsOwnNameWhenACopyHasTheSameSize() throws {
+        let store = try makeStore()
+        let url = try write("Ep 01.mkv", bytes: 4000)
+        rescan(store)
+        let original = try entry(store, "Ep 01.mkv")
+        try store.updatePlayback(itemID: original.id) { $0.position = 5 }
+        try fm.createDirectory(at: media.appendingPathComponent("Archive"), withIntermediateDirectories: true)
+        try fm.moveItem(at: url, to: media.appendingPathComponent("Archive/Ep 01.mkv"))
+        try write("Archive/Ep 01 copy.mkv", bytes: 4000)
+
+        let result = rescan(store)
+        XCTAssertEqual(result.relinked.map(\.id), [original.id])
+        XCTAssertEqual(store.item(id: original.id)?.fileName, "Archive/Ep 01.mkv")
+        XCTAssertEqual(result.added.map(\.fileName), ["Archive/Ep 01 copy.mkv"])
+        XCTAssertEqual(result.missing, [])
+    }
+
+    func testEqualSizesAndEqualNamesStayUnrelinked() throws {
+        let store = try makeStore()
+        // The same name and size in two folders: nothing tells the two apart.
+        try write("A/Ep.mkv", bytes: 4000)
+        try write("B/Ep.mkv", bytes: 4000)
+        rescan(store)
+        for item in store.items { try store.updatePlayback(itemID: item.id) { $0.position = 5 } }
+        try fm.moveItem(at: media.appendingPathComponent("A"), to: media.appendingPathComponent("C"))
+        try fm.moveItem(at: media.appendingPathComponent("B"), to: media.appendingPathComponent("D"))
+
+        let result = rescan(store)
+        XCTAssertEqual(result.relinked, [])
+        XCTAssertEqual(result.missing.count, 2)
+        XCTAssertEqual(result.added.map(\.fileName), ["C/Ep.mkv", "D/Ep.mkv"])
     }
 
     func testPairingNeedsTheSameSizeAndExtension() throws {
@@ -963,6 +1315,25 @@ final class MediaFolderTests: XCTestCase {
         let reopened = try makeDefaultStore()
         XCTAssertEqual(reopened.adoptedOrphanCount, 0)
         XCTAssertEqual(reopened.items, store.items)
+    }
+
+    /// The Linux app's entries are symbolic links in Media/ (also dangling ones): removing an
+    /// entry deletes the link, never the person's file it points to.
+    func testDefaultConfigurationRemoveDeletesTheLinkAndNotItsTarget() throws {
+        let mediaFolder = root.appendingPathComponent("Media", isDirectory: true)
+        try fm.createDirectory(at: mediaFolder, withIntermediateDirectories: true)
+        let target = try write("Their Movie.mkv", bytes: 5000, in: outside)
+        let vanished = try write("Vanished.mkv", bytes: 5000, in: outside)
+        try fm.createSymbolicLink(atPath: mediaFolder.appendingPathComponent("A.mkv").path, withDestinationPath: target.path)
+        try fm.createSymbolicLink(atPath: mediaFolder.appendingPathComponent("B.mkv").path, withDestinationPath: vanished.path)
+        let store = try makeDefaultStore()
+        XCTAssertEqual(store.items.map(\.fileName), ["A.mkv", "B.mkv"])
+        try fm.removeItem(at: vanished)
+
+        for item in store.items { try store.remove(itemID: item.id) }
+        XCTAssertEqual(try fm.contentsOfDirectory(atPath: mediaFolder.path), [])
+        XCTAssertTrue(exists(target))
+        XCTAssertEqual(store.items, [])
     }
 
     func testDefaultConfigurationNeverPrunesOrRelinksByItself() throws {

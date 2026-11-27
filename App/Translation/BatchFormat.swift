@@ -114,8 +114,8 @@ enum BatchFormat {
                 : " \(confirmation.skipped) videos already have an Arabic translation and are skipped."
         }
         if confirmation.unreadable > 0 {
-            text += confirmation.unreadable == 1 ? " The subtitles of 1 video could not be read; it is listed as failed."
-                : " The subtitles of \(confirmation.unreadable) videos could not be read; they are listed as failed."
+            text += confirmation.unreadable == 1 ? " The subtitles of 1 video could not be read; it is left out and listed as failed."
+                : " The subtitles of \(confirmation.unreadable) videos could not be read; they are left out and listed as failed."
         }
         return text
     }

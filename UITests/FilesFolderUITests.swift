@@ -65,9 +65,9 @@ final class FilesFolderUITests: SableUITestCase {
         attachScreenshot("12b-files-folder-subtitle")
         closeSheetIfPresent(AX.Tracks.sheet)
 
-        // Choose it during playback (rewound first: the clip is only 40 s long).
-        restartPlaybackFromBeginning()
+        // Choose it, then rewind: the clip is only 40 s long and keeps playing while the list is open.
         selectSubtitleTrack(prefix: Fixture.externalPrefix)
+        restartPlaybackFromBeginning()
         var last = "nothing"
         let shown = waitUntil("a line of the sidecar subtitle is drawn", timeout: Timeout.playback) {
             guard let snapshot = try? self.element(AX.Player.subtitleText).snapshot(), !snapshot.label.isEmpty else { return false }
@@ -106,8 +106,9 @@ final class FilesFolderUITests: SableUITestCase {
         dismissAddedBanner()
         waitFor(AX.Library.settings).tap()
         waitFor(AX.Settings.screen)
-        let show = scrollToSettingsControl(AX.FilesFolder.showInFiles)
-        XCTAssertTrue(isVisible(show), "“Show in Files” is not reachable in Settings › Storage")
+        // Not scrolled to by hand: the row exists at once (the settings column is not lazy) and
+        // `tap()` scrolls it into view by itself.
+        let show = waitFor(AX.FilesFolder.showInFiles)
         show.tap()
 
         let files = XCUIApplication(bundleIdentifier: "com.apple.DocumentsApp")
@@ -183,12 +184,17 @@ final class FilesFolderUITests: SableUITestCase {
         start.press(forDuration: 0.05, thenDragTo: end)
     }
 
-    /// Scrolls the settings screen until the control is on screen.
+    /// Scrolls the settings screen until the control is on screen: slowly, and back down when a
+    /// swipe carried the control past the top (a fling could skip a single row for good).
     private func scrollToSettingsControl(_ identifier: String) -> XCUIElement {
         let control = element(identifier)
         var swipes = 0
-        while !isVisible(control), swipes < 10 {
-            app.swipeUp()
+        while !isVisible(control), swipes < 30 {
+            if control.exists, control.frame.midY < app.frame.midY {
+                app.swipeDown(velocity: .slow)
+            } else {
+                app.swipeUp(velocity: .slow)
+            }
             swipes += 1
         }
         return control

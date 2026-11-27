@@ -112,6 +112,11 @@ struct PlayerContentView: View {
             UIApplication.shared.isIdleTimerDisabled = playing
             if playing { scheduleHide() } else { revealControls(autoHide: false) }
         }
+        .onChange(of: services.batch.isRunning) { _, running in
+            // A running batch keeps the screen awake and leaves the flag alone while a player is
+            // open: when it stops, playback decides again (a paused video lets the screen sleep).
+            if !running { UIApplication.shared.isIdleTimerDisabled = session.isPlaying }
+        }
         .onChange(of: scenePhase) { _, phase in
             if phase != .active { session.persistNow() }
             // VLCKit has no Picture in Picture: don't keep playing invisibly in the background.

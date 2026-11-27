@@ -41,8 +41,8 @@ struct BatchTranslationSheet: View {
         .modifier(AppleTranslationHost(broker: model.service.appleBroker))
         .task { await model.onAppear() }
         .onDisappear { model.coordinator.sheetDisappeared() }
-        .onChange(of: model.isReviewing) { _, reviewing in
-            if !reviewing { onStarted() }
+        .onChange(of: model.batchStarted) { _, started in
+            if started { onStarted() }
         }
         .sheet(isPresented: Bindable(model).showingKeyEntry) {
             ClaudeKeySheet(service: model.service, onSaved: { model.keySaved() })

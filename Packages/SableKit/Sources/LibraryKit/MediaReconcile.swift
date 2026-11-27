@@ -38,12 +38,14 @@ extension LibraryStore {
     }
 
     /// Brings the library in line with what `scanMediaDirectory` found:
-    /// - a video file without an entry gets one (title from the file name, `addedAt` = the
-    ///   file's creation date);
+    /// - a video file without an entry gets one (title from the file name, `addedAt` = the time
+    ///   of this call, so files found now sort first under "Recently added" whatever their own
+    ///   dates say);
     /// - an entry whose file is gone, and a new file with the same byte size and extension, are
     ///   the same video when that pairing is unique: the entry keeps its id, playback position,
     ///   subtitles, translations and timing and follows the file (also its title, while that was
-    ///   still the automatic one);
+    ///   still the automatic one). When several gone entries or new files share a size (a folder
+    ///   of equal-sized videos was renamed), the file name decides, if it is unique on both sides;
     /// - any other entry whose file is gone is dropped when it holds nothing worth keeping (never
     ///   played, no translations, no subtitles the person attached), otherwise it stays and is
     ///   listed in `missing`;
@@ -104,15 +106,27 @@ extension LibraryStore {
                 let size: Int64
                 let fileExtension: String
             }
+            // Several videos of one size (a folder of equal-sized files renamed or moved): the
+            // file name decides, when it is unique on both sides too.
+            struct NameKey: Hashable {
+                let pair: PairKey
+                let name: String
+            }
             var goneByKey: [PairKey: [UUID]] = [:]
+            var goneCountByName: [NameKey: Int] = [:]
             for id in goneIDs {
                 guard let item = item(id: id), item.fileSize > 0 else { continue }
-                goneByKey[PairKey(size: item.fileSize, fileExtension: item.fileExtension), default: []].append(id)
+                let key = PairKey(size: item.fileSize, fileExtension: item.fileExtension)
+                goneByKey[key, default: []].append(id)
+                goneCountByName[NameKey(pair: key, name: (item.fileName as NSString).lastPathComponent), default: 0] += 1
             }
             var newByKey: [PairKey: [Int]] = [:]
+            var newByName: [NameKey: [Int]] = [:]
             for (offset, video) in newVideos.enumerated() where video.size > 0 {
                 let ext = (video.relativePath as NSString).pathExtension.lowercased()
-                newByKey[PairKey(size: video.size, fileExtension: ext), default: []].append(offset)
+                let key = PairKey(size: video.size, fileExtension: ext)
+                newByKey[key, default: []].append(offset)
+                newByName[NameKey(pair: key, name: (video.relativePath as NSString).lastPathComponent), default: []].append(offset)
             }
             var relinkedIDs: Set<UUID> = []
             var takenOffsets: Set<Int> = []
@@ -120,10 +134,18 @@ extension LibraryStore {
                 guard let index = items.firstIndex(where: { $0.id == id }) else { continue }
                 let item = items[index]
                 let key = PairKey(size: item.fileSize, fileExtension: item.fileExtension)
-                guard goneByKey[key]?.count == 1, let offsets = newByKey[key], offsets.count == 1,
-                      let offset = offsets.first else { continue }
-                let video = newVideos[offset]
                 let oldName = (item.fileName as NSString).lastPathComponent
+                let nameKey = NameKey(pair: key, name: oldName)
+                let offset: Int
+                if goneByKey[key]?.count == 1, let offsets = newByKey[key], offsets.count == 1, let only = offsets.first {
+                    offset = only
+                } else if item.fileSize > 0, goneCountByName[nameKey] == 1, let offsets = newByName[nameKey],
+                          offsets.count == 1, let only = offsets.first {
+                    offset = only
+                } else {
+                    continue
+                }
+                let video = newVideos[offset]
                 let newName = (video.relativePath as NSString).lastPathComponent
                 if item.title == LibraryFileNaming.title(fromFileName: oldName) {
                     items[index].title = LibraryFileNaming.title(fromFileName: newName)
@@ -148,22 +170,29 @@ extension LibraryStore {
             }
         }
 
+        // A file a rescan finds is news now: a copy often keeps the creation date of its
+        // original, which would file it far down "Recently added". Only the default folder's own
+        // adoption (`adoptOnly`) dates an entry by its file, as it always did.
+        let foundAt: Date? = policy == .full && !newVideos.isEmpty ? now() : nil
         for video in newVideos {
             let name = (video.relativePath as NSString).lastPathComponent
+            let addedAt = foundAt ?? video.creationDate ?? video.modificationDate ?? now()
             let item = MediaItem(title: LibraryFileNaming.title(fromFileName: name), fileName: video.relativePath,
-                                 fileSize: video.size, addedAt: video.creationDate ?? video.modificationDate ?? now())
+                                 fileSize: video.size, addedAt: addedAt)
             items.append(item)
             result.added.append(item)
         }
 
         guard result.changedLibrary else { return result }
         try? save()
-        // Files the library made for content that is no longer current.
+        // Files the library made for content that is no longer current. Thumbnails/ is listed
+        // once for all of them (a listing per entry freezes on a large clean-out).
+        let thumbnails = staleFiles.isEmpty && result.removed.isEmpty ? [:] : thumbnailNamesByItemID()
         for item in staleFiles {
-            deleteThumbnails(of: item)
+            deleteThumbnails(of: item, named: thumbnails[item.id.uuidString] ?? [])
             try? fileManager.removeItem(at: extractedDirectory(for: item.id))
         }
-        for item in result.removed { deleteOwnedFiles(of: item) }
+        for item in result.removed { deleteOwnedFiles(of: item, thumbnailNames: thumbnails[item.id.uuidString] ?? []) }
         return result
     }
 

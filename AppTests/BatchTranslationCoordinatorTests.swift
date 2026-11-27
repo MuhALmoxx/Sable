@@ -299,6 +299,220 @@ final class BatchTranslationCoordinatorTests: XCTestCase {
         XCTAssertEqual(relaunched.library.item(id: video.id)?.translatedSubtitles.count, 1)
     }
 
+    // MARK: A confirmation covers the videos it showed, and no others
+
+    @MainActor
+    func testAfterARelaunchEveryRetryIsConfirmedForTheVideosItWouldSend() async throws {
+        let root = temporaryRoot()
+        let services = try makeServices(root: root)
+        let failed = try importVideo(services, title: "Failed before")
+        let other = try importVideo(services, title: "Also failed")
+        let left = try importVideo(services, title: "Left")
+        let failedSubtitles = try attachSubtitle(services, to: failed, lines: 9, firstLine: "The one that failed.")
+        let otherSubtitles = try attachSubtitle(services, to: other, lines: 4, firstLine: "Another one that failed.")
+        let leftSubtitles = try attachSubtitle(services, to: left, lines: 6, firstLine: "The one that was left.")
+        let failedKey = TranslationJobKey(itemID: failed.id, sourceTrackID: failedSubtitles.id)
+        let otherKey = TranslationJobKey(itemID: other.id, sourceTrackID: otherSubtitles.id)
+
+        // A paid batch that was closed with two failed videos and one still to do.
+        var saved = BatchQueue(settings: paidSettings(services, providerID: mock), items: [
+            BatchQueue.NewItem(videoID: failed.id, title: failed.title, sourceTrackID: failedSubtitles.id, totalLines: 9),
+            BatchQueue.NewItem(videoID: other.id, title: other.title, sourceTrackID: otherSubtitles.id, totalLines: 4),
+            BatchQueue.NewItem(videoID: left.id, title: left.title, sourceTrackID: leftSubtitles.id, totalLines: 6),
+        ])
+        for id in [failed.id, other.id] {
+            saved.begin(id)
+            saved.beginTranslating(id, totalLines: 0)
+            XCTAssertEqual(saved.fail(id, message: "Network problem: offline", scope: .item), .itemFailed)
+        }
+        BatchTranslationCoordinator.write(saved, to: services.batch.storeURL)
+
+        let relaunched = try makeServices(root: root)
+        let batch = relaunched.batch
+        XCTAssertEqual(batch.queue?.state, .paused)
+        XCTAssertEqual(batch.queue?.awaitingConfirmation, true)
+
+        // Resume shows, and confirms, the one video that is left.
+        batch.resume()
+        await wait("the confirmation is shown") { batch.pendingConfirmation != nil }
+        XCTAssertEqual(batch.pendingConfirmation?.purpose, .resume)
+        XCTAssertEqual(batch.pendingConfirmation?.videos, 1)
+        XCTAssertEqual(batch.pendingConfirmation?.estimate.cueCount, 6)
+        batch.confirm()
+        await wait("the confirmed video is translated") { batch.queue?.state == .finished }
+        XCTAssertEqual(batch.queue?.item(left.id)?.state, .done)
+        XCTAssertEqual(batch.queue?.totals.failed, 2)
+
+        // The failed videos were in no confirmation of this launch: a retry asks for its own.
+        batch.retryFailed([failed.id])
+        await wait("the retry asks first", timeout: 20) { batch.pendingConfirmation != nil }
+        XCTAssertEqual(batch.pendingConfirmation?.purpose, .retryFailed)
+        XCTAssertEqual(batch.pendingConfirmation?.videos, 1)
+        XCTAssertEqual(batch.pendingConfirmation?.estimate.cueCount, 9)
+        XCTAssertNil(relaunched.translation.job(for: failedKey), "Nothing is sent before the confirmation")
+        batch.confirm()
+        await wait("the retried video is translated") {
+            batch.queue?.item(failed.id)?.state == .done && batch.queue?.state == .finished
+        }
+
+        // …and confirming one retry does not cover the other failed video.
+        batch.retryFailed()
+        await wait("the second retry asks too", timeout: 20) { batch.pendingConfirmation != nil }
+        XCTAssertEqual(batch.pendingConfirmation?.videos, 1)
+        XCTAssertEqual(batch.pendingConfirmation?.estimate.cueCount, 4)
+        XCTAssertNil(relaunched.translation.job(for: otherKey), "Nothing is sent before the confirmation")
+        batch.confirm()
+        await wait("the last video is translated") { batch.queue?.item(other.id)?.state == .done }
+        XCTAssertEqual(relaunched.library.item(id: other.id)?.translatedSubtitles.count, 1)
+    }
+
+    @MainActor
+    func testAVideoThatWasInNoEstimateIsNotSentUnderTheConfirmation() async throws {
+        let root = temporaryRoot()
+        let services = try makeServices(root: root)
+        let readable = try importVideo(services, title: "Readable")
+        let late = try importVideo(services, title: "Readable later")
+        let readableSubtitles = try attachSubtitle(services, to: readable, lines: 12, firstLine: "The one that can be read.")
+        let lateSubtitles = try attachSubtitle(services, to: late, lines: 9, firstLine: "The one that cannot be read yet.")
+        let lateKey = TranslationJobKey(itemID: late.id, sourceTrackID: lateSubtitles.id)
+        let saved = BatchQueue(settings: paidSettings(services, providerID: mock), items: [
+            BatchQueue.NewItem(videoID: readable.id, title: readable.title, sourceTrackID: readableSubtitles.id, totalLines: 12),
+            BatchQueue.NewItem(videoID: late.id, title: late.title, sourceTrackID: lateSubtitles.id, totalLines: 9),
+        ])
+        BatchTranslationCoordinator.write(saved, to: services.batch.storeURL)
+        // The second video's subtitles cannot be read while the confirmation is prepared.
+        let location = try hideSubtitleFile(lateSubtitles, of: late, in: services)
+
+        let relaunched = try makeServices(root: root)
+        let batch = relaunched.batch
+        batch.resume()
+        await wait("the confirmation is shown") { batch.pendingConfirmation != nil }
+        XCTAssertEqual(batch.pendingConfirmation?.videos, 1)
+        XCTAssertEqual(batch.pendingConfirmation?.unreadable, 1)
+        XCTAssertEqual(batch.pendingConfirmation?.estimate.cueCount, 12, "The unreadable video is not in the totals")
+
+        // They can be read again when its turn comes: it still was in no estimate.
+        try FileManager.default.moveItem(at: location.hidden, to: location.file)
+        batch.confirm()
+        await wait("the batch finishes") { batch.queue?.state == .finished }
+        XCTAssertEqual(batch.queue?.item(readable.id)?.state, .done)
+        XCTAssertEqual(batch.queue?.item(late.id)?.state, .failed)
+        XCTAssertEqual(batch.queue?.item(late.id)?.message, BatchTranslationCoordinator.unconfirmedMessage)
+        XCTAssertNil(relaunched.translation.job(for: lateKey), "Nothing was sent for the video the confirmation left out")
+        XCTAssertEqual(relaunched.library.item(id: late.id)?.translatedSubtitles.count, 0)
+
+        // Retry shows its own confirmation, and only then translates it.
+        batch.retryFailed([late.id])
+        await wait("the retry asks first", timeout: 20) { batch.pendingConfirmation != nil }
+        XCTAssertEqual(batch.pendingConfirmation?.videos, 1)
+        XCTAssertEqual(batch.pendingConfirmation?.estimate.cueCount, 9)
+        XCTAssertNil(relaunched.translation.job(for: lateKey))
+        batch.confirm()
+        await wait("the retried video is translated") { batch.queue?.item(late.id)?.state == .done }
+        XCTAssertEqual(relaunched.library.item(id: late.id)?.translatedSubtitles.count, 1)
+    }
+
+    @MainActor
+    func testARetryWithdrawsAConfirmationThatWouldNoLongerMatch() async throws {
+        let root = temporaryRoot()
+        let services = try makeServices(root: root)
+        let failed = try importVideo(services, title: "Failed before")
+        let left = try importVideo(services, title: "Left")
+        let failedSubtitles = try attachSubtitle(services, to: failed, lines: 9, firstLine: "The one that failed.")
+        let leftSubtitles = try attachSubtitle(services, to: left, lines: 6, firstLine: "The one that was left.")
+        var saved = BatchQueue(settings: paidSettings(services, providerID: mock), items: [
+            BatchQueue.NewItem(videoID: failed.id, title: failed.title, sourceTrackID: failedSubtitles.id, totalLines: 9),
+            BatchQueue.NewItem(videoID: left.id, title: left.title, sourceTrackID: leftSubtitles.id, totalLines: 6),
+        ])
+        saved.begin(failed.id)
+        saved.beginTranslating(failed.id, totalLines: 0)
+        XCTAssertEqual(saved.fail(failed.id, message: "Network problem: offline", scope: .item), .itemFailed)
+        BatchTranslationCoordinator.write(saved, to: services.batch.storeURL)
+
+        let relaunched = try makeServices(root: root)
+        let batch = relaunched.batch
+        batch.resume()
+        await wait("the confirmation is shown") { batch.pendingConfirmation != nil }
+        XCTAssertEqual(batch.pendingConfirmation?.videos, 1)
+        XCTAssertEqual(batch.pendingConfirmation?.estimate.cueCount, 6)
+
+        // The failed row's Retry is on screen under the confirmation. Tapping it puts a second
+        // video in the queue, so the confirmation that showed one video is taken back.
+        batch.retryFailed([failed.id])
+        XCTAssertNil(batch.preparation, "The confirmation for one video is withdrawn")
+        XCTAssertEqual(batch.queue?.item(failed.id)?.state, .waiting)
+        XCTAssertEqual(batch.queue?.state, .paused)
+        XCTAssertEqual(batch.queue?.awaitingConfirmation, true)
+        batch.confirm()
+        XCTAssertEqual(batch.queue?.state, .paused, "There is nothing to confirm any more")
+
+        // Resume shows both.
+        batch.resume()
+        await wait("the confirmation for both is shown") { batch.pendingConfirmation != nil }
+        XCTAssertEqual(batch.pendingConfirmation?.videos, 2)
+        XCTAssertEqual(batch.pendingConfirmation?.estimate.cueCount, 15)
+        batch.confirm()
+        await wait("both are translated") { batch.queue?.state == .finished }
+        XCTAssertEqual(batch.queue?.items.map(\.state), [.done, .done])
+    }
+
+    @MainActor
+    func testAModelChangeAsksAgainAlsoForAVideoThatFailedBeforeIt() async throws {
+        let root = temporaryRoot()
+        let services = try makeServices(root: root)
+        let claude = ClaudeTranslationProvider.providerID
+        try XCTSkipIf(services.translation.hasClaudeKey, "This simulator's Keychain holds a Claude key; the test must not send anything")
+        let failing = try importVideo(services, title: "Fails first")
+        let waiting = try importVideo(services, title: "Waits")
+        let failingSubtitles = try attachSubtitle(services, to: failing, lines: 9, firstLine: "The one that fails.")
+        let waitingSubtitles = try attachSubtitle(services, to: waiting, lines: 6, firstLine: "The one that waits.")
+        let failingKey = TranslationJobKey(itemID: failing.id, sourceTrackID: failingSubtitles.id)
+        // One video at a time, so the order of events below is fixed.
+        let saved = BatchQueue(settings: paidSettings(services, providerID: claude), items: [
+            BatchQueue.NewItem(videoID: failing.id, title: failing.title, sourceTrackID: failingSubtitles.id, totalLines: 9),
+            BatchQueue.NewItem(videoID: waiting.id, title: waiting.title, sourceTrackID: waitingSubtitles.id, totalLines: 6),
+        ])
+        BatchTranslationCoordinator.write(saved, to: services.batch.storeURL)
+
+        let relaunched = try makeServices(root: root)
+        let batch = relaunched.batch
+        let originalModel = relaunched.settings.claudeModelID
+        defer { relaunched.settings.claudeModelID = originalModel }
+        batch.resume()
+        await wait("the confirmation is shown") { batch.pendingConfirmation != nil }
+        XCTAssertEqual(batch.pendingConfirmation?.videos, 2)
+
+        // After the totals were shown the first video's subtitles become unreadable: it fails on
+        // its own. The second one stops the batch at the missing key.
+        let location = try hideSubtitleFile(failingSubtitles, of: failing, in: relaunched)
+        batch.confirm()
+        await wait("the first video failed and the batch paused at the missing key") {
+            batch.queue?.item(failing.id)?.state == .failed && batch.queue?.pause?.reason == .account
+        }
+        XCTAssertEqual(batch.queue?.item(waiting.id)?.state, .paused)
+
+        // Another model is chosen in Settings: Resume asks again for what is left.
+        let otherModel = try XCTUnwrap(ClaudeModels.options.first { $0.id != originalModel })
+        relaunched.settings.claudeModelID = otherModel.id
+        batch.resume()
+        await wait("the new model is confirmed first") { batch.pendingConfirmation != nil }
+        XCTAssertEqual(batch.pendingConfirmation?.videos, 1)
+        XCTAssertEqual(batch.queue?.settings.modelID, otherModel.id)
+        batch.confirm()
+        await wait("the batch pauses at the missing key again") {
+            batch.preparation == nil && batch.queue?.pause?.reason == .account && batch.queue?.item(waiting.id)?.attempts == 2
+        }
+
+        // The failed video was only ever confirmed with the old model and its price.
+        try FileManager.default.moveItem(at: location.hidden, to: location.file)
+        batch.retryFailed([failing.id])
+        await wait("the retry asks first", timeout: 20) { batch.pendingConfirmation != nil }
+        XCTAssertEqual(batch.pendingConfirmation?.purpose, .retryFailed)
+        XCTAssertEqual(batch.pendingConfirmation?.videos, 1)
+        XCTAssertNil(relaunched.translation.job(for: failingKey), "Nothing is sent with the new model before it is confirmed")
+        batch.discard()
+    }
+
     // MARK: Paid providers and account problems
 
     @MainActor
@@ -433,6 +647,7 @@ final class BatchTranslationCoordinatorTests: XCTestCase {
         keeping.keepCurrentBatch()
         XCTAssertEqual(keeping.screen, .progress, "View current batch")
         XCTAssertFalse(keeping.isReviewing)
+        XCTAssertFalse(keeping.batchStarted, "Looking at the current batch starts none, so the library keeps its selection")
 
         let replacing = BatchTranslationSheetModel(services: services, request: BatchSheetRequest(videoIDs: [other.id]))
         XCTAssertEqual(replacing.screen, .replace)
@@ -600,6 +815,26 @@ final class BatchTranslationCoordinatorTests: XCTestCase {
         let directory = try XCTUnwrap(Bundle.main.url(forResource: "UITestFixtures", withExtension: nil),
                                       "UITestFixtures is missing from the Debug app bundle")
         return directory.appendingPathComponent(name)
+    }
+
+    /// The settings of a batch whose provider needs a confirmation, one video at a time. With
+    /// the mock's id the batch behaves like a paid one and still runs offline.
+    @MainActor
+    private func paidSettings(_ services: AppServices, providerID: String) -> BatchQueue.Settings {
+        BatchQueue.Settings(providerID: providerID, modelID: services.translation.modelID(for: providerID), targetLanguage: "ar",
+                            concurrency: 1, retranslate: false, requiresConfirmation: true)
+    }
+
+    /// Makes an attached subtitle file unreadable, also when it was read before. Move `hidden`
+    /// back to `file` to make it readable again.
+    @MainActor
+    private func hideSubtitleFile(_ ref: ExternalSubtitleRef, of item: MediaItem,
+                                  in services: AppServices) throws -> (file: URL, hidden: URL) {
+        let file = services.library.subtitleURL(for: ref)
+        let hidden = file.appendingPathExtension("hidden")
+        try FileManager.default.moveItem(at: file, to: hidden)
+        services.subtitles.forget(itemID: item.id)
+        return (file, hidden)
     }
 
     /// A copy of night-roof.mkv (embedded English SRT `emb:mkv:4`, 9 lines) under `title`.

@@ -91,7 +91,7 @@ struct LibraryScreen: View {
             content(items: items, allItems: allItems, jobs: jobs, missing: missing)
             if isSelecting {
                 LibrarySelectionBar(selectedCount: selection.count,
-                                    selectableCount: selectable.count,
+                                    canSelectAll: !selection.isSuperset(of: selectable),
                                     onSelectAll: { selection.formUnion(selectable) },
                                     onTranslate: { translateSelection(in: items) },
                                     onDone: { endSelection() })

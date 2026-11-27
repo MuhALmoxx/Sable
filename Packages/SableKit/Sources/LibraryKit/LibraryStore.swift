@@ -162,6 +162,7 @@ public final class LibraryStore {
     /// Adds an entry for a video that already sits in the media directory (opened in place from
     /// the Files app, say) at `relativePath` ("Show/Ep 01.mkv"). Returns the existing entry when
     /// there is one. The file is never copied, moved or deleted, also not when saving fails.
+    /// `addedAt` is the time of the call, as for a file a rescan finds (`reconcile(with:)`).
     @discardableResult
     public func registerExistingVideo(relativePath: String) throws -> MediaItem {
         if let existing = items.first(where: { $0.fileName == relativePath }) { return existing }
@@ -175,7 +176,7 @@ public final class LibraryStore {
             title: LibraryFileNaming.title(fromFileName: name),
             fileName: relativePath,
             fileSize: Self.fileSize(of: attributes),
-            addedAt: (attributes[.creationDate] as? Date) ?? (attributes[.modificationDate] as? Date) ?? now()
+            addedAt: now()
         )
         items.append(item)
         do {
@@ -197,8 +198,11 @@ public final class LibraryStore {
     /// Moves (or copies) `source` into `directory` under a unique, sanitized name. The data is
     /// first written to a hidden ".partial-…" file and renamed when complete, so an interrupted
     /// import never leaves a truncated file with a real name. A failed move falls back to a copy.
+    /// `reservedNames` are treated as taken although no file has them (the names of library
+    /// entries whose file is gone, so another video does not land on such an entry).
     public static func transferFile(from source: URL, toDirectory directory: URL, copy: Bool,
-                                    preferredName: String? = nil) throws -> TransferredFile {
+                                    preferredName: String? = nil,
+                                    reservedNames: Set<String> = []) throws -> TransferredFile {
         let fm = FileManager.default
         let sourceName = source.lastPathComponent
         var isDirectory: ObjCBool = false
@@ -238,7 +242,7 @@ public final class LibraryStore {
         var attempts = 0
         while true {
             finalName = LibraryFileNaming.uniqueFileName(desired) { name in
-                fm.fileExists(atPath: directory.appendingPathComponent(name).path)
+                reservedNames.contains(name) || fm.fileExists(atPath: directory.appendingPathComponent(name).path)
             }
             do {
                 try fm.moveItem(at: partial, to: directory.appendingPathComponent(finalName))
@@ -326,7 +330,7 @@ public final class LibraryStore {
         items[index].externalSubtitles.removeAll { $0.id == id }
         if items[index].playback.subtitleTrackID == id { items[index].playback.subtitleTrackID = nil }
         try save()
-        try? fileManager.removeItem(at: subtitleURL(for: ref))
+        deleteOwnedFile(named: ref.fileName, in: subtitlesDirectory)
     }
 
     /// Subtitle files are text; anything larger than this is not one.
@@ -401,7 +405,7 @@ public final class LibraryStore {
         if let existing = previous.firstIndex(where: { $0.id == id }) {
             let oldFile = previous[existing].fileName
             items[index].translatedSubtitles[existing] = ref
-            if oldFile != fileName { try? fileManager.removeItem(at: subtitlesDirectory.appendingPathComponent(oldFile)) }
+            if oldFile != fileName { deleteOwnedFile(named: oldFile, in: subtitlesDirectory) }
         } else {
             items[index].translatedSubtitles.append(ref)
         }
@@ -436,7 +440,7 @@ public final class LibraryStore {
         items[index].translatedSubtitles.removeAll { $0.id == id }
         if items[index].playback.subtitleTrackID == id { items[index].playback.subtitleTrackID = nil }
         try save()
-        try? fileManager.removeItem(at: translationURL(for: ref))
+        deleteOwnedFile(named: ref.fileName, in: subtitlesDirectory)
     }
 
     // MARK: Updates
@@ -489,7 +493,10 @@ public final class LibraryStore {
     }
 
     /// Removes the item, its media file, thumbnail, subtitles, translations and extractions.
-    /// Timing is removed by the app (`TimingStore.removeAll(videoID:)`).
+    /// Timing is removed by the app (`TimingStore.removeAll(videoID:)`). Only a file (or a link)
+    /// inside the media folder is ever deleted: an entry whose name is damaged, or is now the
+    /// name of a folder, leaves the file system alone. The same holds for the names it records
+    /// for its subtitle, translation and thumbnail files (`deleteOwnedFile`).
     public func remove(itemID: UUID) throws {
         guard let index = items.firstIndex(where: { $0.id == itemID }) else { throw LibraryError.itemNotFound }
         let item = items[index]
@@ -500,27 +507,64 @@ public final class LibraryStore {
             items.insert(item, at: index)
             throw error
         }
-        try? fileManager.removeItem(at: mediaURL(for: item))
+        // Only ever one file inside the media folder: a damaged name ("", "..", a folder's
+        // name) must not take the folder, or something outside it, along.
+        if Self.isPlainRelativePath(item.fileName) {
+            let url = mediaURL(for: item)
+            if let attributes = try? fileManager.attributesOfItem(atPath: url.path),
+               let type = Self.fileType(of: attributes), type == .typeRegular || type == .typeSymbolicLink {
+                try? fileManager.removeItem(at: url)
+            }
+        }
         deleteOwnedFiles(of: item)
     }
 
+    /// A relative path that stays inside the folder it is appended to.
+    static func isPlainRelativePath(_ path: String) -> Bool {
+        guard !path.isEmpty else { return false }
+        return !path.split(separator: "/", omittingEmptySubsequences: false)
+            .contains { $0.isEmpty || $0 == "." || $0 == ".." }
+    }
+
     /// Deletes what the library itself made for an item: thumbnails, attached subtitle copies,
-    /// translations and extractions. Never touches the video file.
-    func deleteOwnedFiles(of item: MediaItem) {
-        deleteThumbnails(of: item)
-        for ref in item.externalSubtitles { try? fileManager.removeItem(at: subtitleURL(for: ref)) }
-        for ref in item.translatedSubtitles { try? fileManager.removeItem(at: translationURL(for: ref)) }
+    /// translations and extractions. Never touches the video file. `thumbnailNames`: see
+    /// `deleteThumbnails(of:named:)`.
+    func deleteOwnedFiles(of item: MediaItem, thumbnailNames: [String]? = nil) {
+        deleteThumbnails(of: item, named: thumbnailNames)
+        for ref in item.externalSubtitles { deleteOwnedFile(named: ref.fileName, in: subtitlesDirectory) }
+        for ref in item.translatedSubtitles { deleteOwnedFile(named: ref.fileName, in: subtitlesDirectory) }
         try? fileManager.removeItem(at: extractedDirectory(for: item.id))
     }
 
-    func deleteThumbnails(of item: MediaItem) {
-        if let thumb = thumbnailURL(for: item) { try? fileManager.removeItem(at: thumb) }
+    /// Deletes one file the library made in `directory` (Subtitles/ or Thumbnails/) under a name
+    /// an entry records. Such a name can be damaged like the entry's own: only the plain name of
+    /// a file (or a link) right inside `directory` is deleted, never a folder ("" and "." are
+    /// `directory` itself) and nothing outside it ("..", a path).
+    func deleteOwnedFile(named name: String, in directory: URL) {
+        guard !name.contains("/"), Self.isPlainRelativePath(name) else { return }
+        let url = directory.appendingPathComponent(name)
+        guard let attributes = try? fileManager.attributesOfItem(atPath: url.path),
+              let type = Self.fileType(of: attributes), type == .typeRegular || type == .typeSymbolicLink else { return }
+        try? fileManager.removeItem(at: url)
+    }
+
+    /// `known`: the item's files in Thumbnails/ when the caller has already listed the folder
+    /// (`thumbnailNamesByItemID`); nil lists it here.
+    func deleteThumbnails(of item: MediaItem, named known: [String]? = nil) {
+        if let recorded = item.thumbnailFileName { deleteOwnedFile(named: recorded, in: thumbnailsDirectory) }
         // Thumbnails written under the item's id but not (yet) recorded on the item.
-        if let names = try? fileManager.contentsOfDirectory(atPath: thumbnailsDirectory.path) {
-            for name in names where name.hasPrefix(item.id.uuidString) {
-                try? fileManager.removeItem(at: thumbnailsDirectory.appendingPathComponent(name))
-            }
+        let names = known ?? ((try? fileManager.contentsOfDirectory(atPath: thumbnailsDirectory.path)) ?? [])
+            .filter { $0.hasPrefix(item.id.uuidString) }
+        for name in names { try? fileManager.removeItem(at: thumbnailsDirectory.appendingPathComponent(name)) }
+    }
+
+    /// One listing of Thumbnails/, grouped by the item id each name starts with.
+    func thumbnailNamesByItemID() -> [String: [String]] {
+        var byID: [String: [String]] = [:]
+        for name in (try? fileManager.contentsOfDirectory(atPath: thumbnailsDirectory.path)) ?? [] {
+            byID[String(name.prefix(36)), default: []].append(name)
         }
+        return byID
     }
 
     // MARK: Caches
