@@ -221,3 +221,58 @@ enum AX {
         static let limitReached = "chatgpt.limitReached"
     }
 }
+
+// MARK: - Batch translation (docs/FILES-AND-BATCH.md, Part 2): library selection, strip, batch sheet.
+extension AX {
+    enum LibrarySelection {
+        /// Enters select mode ("Select") and leaves it ("Done") from the search row.
+        static let toggle = "library.selection.toggle"
+        /// "Select" in an item's context menu.
+        static let menuSelect = "library.selection.menuSelect"
+        static let bar = "library.selection.bar"
+        static let count = "library.selection.count"
+        static let selectAll = "library.selection.selectAll"
+        static let translate = "library.selection.translate"
+        static let done = "library.selection.done"
+    }
+    enum Batch {
+        static let strip = "batch.strip"
+        static let stripDismiss = "batch.strip.dismiss"
+        static let sheet = "batch.sheet"
+        // Review
+        static func reviewItem(_ title: String) -> String { "batch.review.\(title)" }
+        static func include(_ title: String) -> String { "batch.include.\(title)" }
+        static func source(_ title: String) -> String { "batch.source.\(title)" }
+        static let skipExisting = "batch.skipExisting"
+        static let start = "batch.start"
+        static let replace = "batch.replace"
+        static let keepCurrent = "batch.keepCurrent"
+        // Reading and confirmation
+        static let reading = "batch.reading"
+        static let cancelReading = "batch.cancelReading"
+        static let estimate = "batch.estimate"
+        // Progress
+        static let status = "batch.status"
+        static let progress = "batch.progress"
+        static let progressLabel = "batch.progressLabel"
+        static let pauseMessage = "batch.pauseMessage"
+        static func item(_ title: String) -> String { "batch.item.\(title)" }
+        static func retry(_ title: String) -> String { "batch.retry.\(title)" }
+        static let cancel = "batch.cancel"
+        static let resume = "batch.resume"
+        static let retryFailed = "batch.retryFailed"
+        static let done = "batch.done"
+    }
+}
+
+// MARK: - The Sable folder in Files (docs/FILES-AND-BATCH.md, Part 1).
+extension AX {
+    enum FilesFolder {
+        /// The line in the library's empty state that names the folder as a way to add videos.
+        static let emptyStateHint = "filesFolder.emptyStateHint"
+        /// Settings › Storage: the row that says where the videos are.
+        static let settingsRow = "filesFolder.settingsRow"
+        /// Settings › Storage: opens the Files app at the folder.
+        static let showInFiles = "filesFolder.showInFiles"
+    }
+}

@@ -38,6 +38,16 @@ struct TranslationJobState: Equatable {
     var planNotEligible = false
 }
 
+/// How a job ended, for callers that wait for it (batch translation).
+enum TranslationJobOutcome: Equatable {
+    /// Saved to the library as `trackID`.
+    case completed(trackID: String)
+    /// Stopped with its checkpoint: cancelled, or (`bySystem`) iOS ended the background time.
+    case stopped(bySystem: Bool)
+    /// `error` is the provider error when there was one (nil when e.g. saving failed).
+    case failed(message: String, error: TranslationError?)
+}
+
 /// What the sheet shows before a job starts.
 struct TranslationPreparation: Equatable {
     var hasCachedResult: Bool
@@ -102,6 +112,14 @@ final class TranslationService {
     @ObservationIgnored private var specs: [TranslationJobKey: TranslationJobSpec] = [:]
     @ObservationIgnored private var results: [TranslationJobKey: SubtitleDocument] = [:]
     @ObservationIgnored private var backgroundTask: UIBackgroundTaskIdentifier = .invalid
+    /// Callers waiting in `outcome(for:)` for a running job to end.
+    @ObservationIgnored private var waiters: [TranslationJobKey: [CheckedContinuation<TranslationJobOutcome, Never>]] = [:]
+    /// Progress callbacks of jobs started without a player (batch translation).
+    @ObservationIgnored private var progressHandlers: [TranslationJobKey: (TranslationProgress) -> Void] = [:]
+    /// The provider error behind a failed job, so a waiting caller can tell what kind it was.
+    @ObservationIgnored private var failures: [TranslationJobKey: TranslationError] = [:]
+    /// Jobs stopped because iOS ended the app's background time.
+    @ObservationIgnored private var stoppedBySystem: Set<TranslationJobKey> = []
 
     init(library: LibraryStore, settings: AppSettings, keychain: KeychainStore) {
         self.library = library
@@ -285,6 +303,28 @@ final class TranslationService {
 
     func isRunning(_ key: TranslationJobKey) -> Bool { tasks[key] != nil }
 
+    /// Waits until the job for `key` has ended and says how it ended. Returns at once when no job
+    /// is running for `key` (with the outcome of the last one; `.stopped` when there was none).
+    func outcome(for key: TranslationJobKey) async -> TranslationJobOutcome {
+        guard tasks[key] != nil else { return currentOutcome(key) }
+        return await withCheckedContinuation { (continuation: CheckedContinuation<TranslationJobOutcome, Never>) in
+            self.waiters[key, default: []].append(continuation)
+        }
+    }
+
+    private func currentOutcome(_ key: TranslationJobKey) -> TranslationJobOutcome {
+        guard let state = jobs[key] else { return .stopped(bySystem: stoppedBySystem.contains(key)) }
+        switch state.phase {
+        case .completed:
+            if let trackID = state.resultTrackID { return .completed(trackID: trackID) }
+            return .failed(message: "The translation finished but its track was not saved.", error: nil)
+        case let .failed(message):
+            return .failed(message: message, error: failures[key])
+        case .paused, .running:
+            return .stopped(bySystem: stoppedBySystem.contains(key))
+        }
+    }
+
     /// Cache, checkpoint and estimate for a spec (no provider requests).
     func prepare(_ spec: TranslationJobSpec) async -> TranslationPreparation {
         let cached = await engine.cachedResult(for: spec) != nil
@@ -295,7 +335,25 @@ final class TranslationService {
 
     /// Starts or resumes (the engine continues from a checkpoint automatically).
     func start(_ spec: TranslationJobSpec, key: TranslationJobKey, session: PlayerSession) {
+        // App-lifetime container, kept strongly: the player that started the job may close (and
+        // another player may open this video) before the job finishes.
+        launch(spec, key: key, session: session, services: session.services, progressHandler: nil)
+    }
+
+    /// Starts or resumes a job that belongs to no player (batch translation). The result is saved
+    /// like any other translation; a player that is open on this video is not touched directly
+    /// (its shown track never changes) and learns about the new track from the library revision
+    /// bump, as it does for every other library change. `onProgress` runs on the main actor.
+    func start(_ spec: TranslationJobSpec, key: TranslationJobKey, services: AppServices,
+               onProgress: ((TranslationProgress) -> Void)? = nil) {
+        launch(spec, key: key, session: nil, services: services, progressHandler: onProgress)
+    }
+
+    private func launch(_ spec: TranslationJobSpec, key: TranslationJobKey, session: PlayerSession?,
+                        services: AppServices, progressHandler: ((TranslationProgress) -> Void)?) {
         guard tasks[key] == nil else { return }
+        failures[key] = nil
+        stoppedBySystem.remove(key)
         let provider: any TranslationProvider
         do {
             provider = try makeProvider(id: spec.providerID)
@@ -304,14 +362,12 @@ final class TranslationService {
             return
         }
         specs[key] = spec
+        progressHandlers[key] = progressHandler
         var state = TranslationJobState(phase: .running, providerID: spec.providerID, modelID: spec.modelID)
         state.progress = jobs[key]?.progress
         jobs[key] = state
 
         let engine = self.engine
-        // App-lifetime container, kept strongly: the player that started the job may close (and
-        // another player may open this video) before the job finishes.
-        let services = session.services
         let onProgress: @Sendable (TranslationProgress) -> Void = { [weak self] progress in
             Task { @MainActor in self?.updateProgress(key, progress) }
         }
@@ -382,6 +438,7 @@ final class TranslationService {
         if let old = state.progress, old.completedCues > progress.completedCues, old.totalCues == progress.totalCues { return }
         state.progress = progress
         jobs[key] = state
+        progressHandlers[key]?(progress)
     }
 
     private func finish(_ key: TranslationJobKey, spec: TranslationJobSpec, result: SubtitleDocument,
@@ -421,6 +478,7 @@ final class TranslationService {
     private func markFailed(_ key: TranslationJobKey, spec: TranslationJobSpec, error: Error) {
         var state = jobs[key] ?? TranslationJobState(phase: .running, providerID: spec.providerID, modelID: spec.modelID)
         state.phase = .failed(Self.message(for: error))
+        failures[key] = error as? TranslationError
         state.planLimitReached = false
         state.planNotEligible = false
         if let t = error as? TranslationError {
@@ -449,7 +507,10 @@ final class TranslationService {
 
     private func taskEnded(_ key: TranslationJobKey) {
         tasks[key] = nil
+        progressHandlers[key] = nil
         updateBackgroundTask()
+        let outcome = currentOutcome(key)
+        for waiter in waiters.removeValue(forKey: key) ?? [] { waiter.resume(returning: outcome) }
     }
 
     static func message(for error: Error) -> String {
@@ -496,7 +557,10 @@ final class TranslationService {
 
     /// iOS is about to suspend the app: stop jobs (each keeps its checkpoint) and end the task.
     private func backgroundTimeExpired() {
-        for task in tasks.values { task.cancel() }
+        for (key, task) in tasks {
+            stoppedBySystem.insert(key)
+            task.cancel()
+        }
         if backgroundTask != .invalid {
             UIApplication.shared.endBackgroundTask(backgroundTask)
             backgroundTask = .invalid

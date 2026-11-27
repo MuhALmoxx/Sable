@@ -171,6 +171,125 @@ public enum LibraryFileNaming {
         return LanguageCode(tag)
     }
 
+    // MARK: Sidecar subtitles
+
+    /// The subtitle files among `candidates` that belong to `video` because of their name: same
+    /// folder, and the video's base name, optionally followed by language / flag components.
+    /// For "Ep 01.mkv": "Ep 01.srt", "Ep 01.en.srt", "Ep 01.eng.forced.srt", "Ep 01.ar.ass",
+    /// "Ep 01_English.srt". Numbers are never skipped: "Movie 2.en.srt" is not a subtitle of
+    /// "Movie.mkv". Case is ignored. Both sides may be plain names or "/"-separated relative
+    /// paths. Result in the order of `candidates`.
+    public static func sidecarSubtitles(forVideo video: String, among candidates: [String]) -> [String] {
+        let folder = (video as NSString).deletingLastPathComponent
+        let base = lowercasedBaseName(video)
+        guard !base.isEmpty else { return [] }
+        return candidates.filter { candidate in
+            guard isSubtitleFileName(candidate), (candidate as NSString).deletingLastPathComponent == folder else { return false }
+            return isSidecarBaseName(lowercasedBaseName(candidate), ofVideoBaseName: base)
+        }
+    }
+
+    /// `sidecarSubtitles` for a whole folder tree at once: video path -> its subtitle paths (in
+    /// the order of `subtitles`). When a subtitle fits several videos of its folder, the longest
+    /// video name wins ("Movie.it.srt" goes to "Movie.it.mkv", not to "Movie.mkv" as its Italian
+    /// track); videos that differ only in their extension all get it.
+    public static func sidecarAssignments(videos: [String], subtitles: [String]) -> [String: [String]] {
+        // folder -> lowercased base name -> video paths
+        var videosByFolder: [String: [String: [String]]] = [:]
+        for video in videos {
+            let base = lowercasedBaseName(video)
+            guard !base.isEmpty else { continue }
+            videosByFolder[(video as NSString).deletingLastPathComponent, default: [:]][base, default: []].append(video)
+        }
+        var result: [String: [String]] = [:]
+        for subtitle in subtitles where isSubtitleFileName(subtitle) {
+            guard let byBase = videosByFolder[(subtitle as NSString).deletingLastPathComponent] else { continue }
+            let characters = Array(lowercasedBaseName(subtitle))
+            // Longest candidate video name first: the whole base name, then every prefix that
+            // ends right before a separator.
+            var cut = characters.count
+            while cut > 0 {
+                if cut == characters.count || sidecarSeparators.contains(characters[cut]),
+                   let owners = byBase[String(characters[..<cut])],
+                   cut == characters.count || isSidecarSuffix(String(characters[cut...])) {
+                    for owner in owners { result[owner, default: []].append(subtitle) }
+                    break
+                }
+                cut -= 1
+            }
+        }
+        return result
+    }
+
+    private static let sidecarSeparators: Set<Character> = [".", "_", "-", " "]
+
+    private static func isSubtitleFileName(_ name: String) -> Bool {
+        subtitleExtensions.contains((name as NSString).pathExtension.lowercased())
+    }
+
+    private static func lowercasedBaseName(_ path: String) -> String {
+        (((path as NSString).lastPathComponent as NSString).deletingPathExtension).lowercased()
+    }
+
+    /// Both arguments lowercased, without folder and extension.
+    static func isSidecarBaseName(_ subtitle: String, ofVideoBaseName video: String) -> Bool {
+        if subtitle == video { return true }
+        guard subtitle.hasPrefix(video) else { return false }
+        return isSidecarSuffix(String(subtitle.dropFirst(video.count)))
+    }
+
+    /// What may follow the video's name in a sidecar's name: ".en", ".eng.forced", ".pt-BR",
+    /// "_English", " - Arabic", " (eng)". It must start with a separator and hold nothing but
+    /// language tags, language names and flag words. After a dot any language code counts;
+    /// after "_", "-" or a space only unambiguous ones do, as in `guessLanguage`.
+    static func isSidecarSuffix(_ suffix: String) -> Bool {
+        guard let first = suffix.first, sidecarSeparators.contains(first) else { return false }
+        var sawComponent = false
+        for (position, piece) in suffix.split(separator: ".", omittingEmptySubsequences: false).enumerated() {
+            let text = piece.trimmingCharacters(in: .whitespaces)
+            if text.isEmpty { continue }
+            let lower = text.lowercased()
+            // The first piece comes before any dot, so it was introduced by "_", "-" or a space.
+            if position > 0, flagComponents.contains(lower) || languageTag(text) != nil {
+                sawComponent = true
+                continue
+            }
+            let tokens = lower.split(whereSeparator: { $0 == "_" || $0 == "-" || $0 == " " })
+                .map { $0.trimmingCharacters(in: CharacterSet(charactersIn: "()[]")) }
+                .filter { !$0.isEmpty }
+            if tokens.isEmpty { continue }
+            guard tokens.allSatisfy(isUnambiguousLanguageToken) else { return false }
+            sawComponent = true
+        }
+        return sawComponent
+    }
+
+    private static func isUnambiguousLanguageToken(_ lower: String) -> Bool {
+        if flagComponents.contains(lower) || languageNames[lower] != nil { return true }
+        if lower.count == 3 { return normalizedTwoLetter(lower) != nil }
+        if lower.count == 2 { return separatorSafeTwoLetter.contains(lower) }
+        return false
+    }
+
+    // MARK: Paths
+
+    /// "Show/Ep 01.mkv" for the file "/x/Documents/Show/Ep 01.mkv" inside "/x/Documents". nil
+    /// when `path` is not inside `directory` (or is the directory itself). Both paths must
+    /// already be in the same form (standardized, symbolic links resolved the same way).
+    public static func relativePath(ofPath path: String, insideDirectoryPath directory: String) -> String? {
+        var base = directory
+        while base.count > 1, base.hasSuffix("/") { base.removeLast() }
+        guard !base.isEmpty else { return nil }
+        let prefix = base == "/" ? "/" : base + "/"
+        guard path.hasPrefix(prefix) else { return nil }
+        var relative = String(path.dropFirst(prefix.count))
+        while relative.hasSuffix("/") { relative.removeLast() }
+        guard !relative.isEmpty else { return nil }
+        let components = relative.split(separator: "/", omittingEmptySubsequences: false)
+        guard !components.contains(where: { $0.isEmpty || $0 == "." || $0 == ".." }) else { return nil }
+        return relative
+    }
+
     /// Three-letter codes `LanguageCode.normalized` maps to two letters.
     private static func normalizedTwoLetter(_ three: String) -> String? {
         guard let code = LanguageCode.normalized(three), code.rawValue.count == 2 else { return nil }

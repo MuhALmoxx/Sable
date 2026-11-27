@@ -70,28 +70,28 @@ final class TranslationSheetModel {
     var selectedTrack: SubtitleTrackDescriptor? { selectedTrackID.flatMap { id in session.subtitleTracks.first { $0.id == id } } }
 
     func existingTranslation(for sourceID: String) -> SubtitleTrackDescriptor? {
-        session.subtitleTracks.first { track in
-            if case let .translated(source, _, _) = track.origin {
-                return source == sourceID && track.language?.primary == TranslationService.target.code.primary
-            }
-            return false
-        }
+        BatchSourceChooser.existingTranslation(of: sourceID, in: session.subtitleTracks, target: TranslationService.target.code)
     }
 
     /// nil when translatable, otherwise the reason shown on the row.
     nonisolated static func unavailableReason(_ track: SubtitleTrackDescriptor) -> String? {
-        if track.kind == .image { return "Image-based (PGS/VobSub) — needs OCR, not supported" }
-        if track.language?.primary == TargetLanguages.arabic.code.primary { return "Already Arabic" }
-        return nil
+        guard let reason = BatchSourceChooser.unavailable(track, target: TargetLanguages.arabic.code) else { return nil }
+        switch reason {
+        case .imageOnly: return "Image-based (PGS/VobSub) — needs OCR, not supported"
+        case .alreadyTarget: return "Already Arabic"
+        case .noSubtitles: return nil
+        }
     }
 
+    /// The track shown in the player (or the source of the shown translation) when it can be
+    /// translated; otherwise the rule batch translation uses too (`BatchSourceChooser`).
     private func defaultTrackID() -> String? {
-        let candidates = sourceTracks.filter { Self.unavailableReason($0) == nil }
-        let english = candidates.filter { $0.language?.primary == "en" }
+        let target = TranslationService.target.code
+        let candidates = BatchSourceChooser.candidates(in: session.subtitleTracks, target: target)
         let active = session.activeSubtitle?.descriptor
         if let active, !Self.isTranslation(active), candidates.contains(where: { $0.id == active.id }) { return active.id }
         if let active, case let .translated(source, _, _) = active.origin, candidates.contains(where: { $0.id == source }) { return source }
-        return (english.first { $0.isDefault } ?? english.first ?? candidates.first)?.id
+        return BatchSourceChooser.defaultSource(in: session.subtitleTracks, target: target)?.id
     }
 
     // MARK: Job
@@ -362,8 +362,7 @@ final class TranslationSheetModel {
 
     func costRangeLabel(_ estimate: CostEstimate) -> String? {
         guard providerID == ClaudeTranslationProvider.providerID, let model = selectedModel else { return nil }
-        let range = estimate.costRange(inputPricePerMTok: model.inputPricePerMTok, outputPricePerMTok: model.outputPricePerMTok)
-        return "\(Self.dollars(range.lowerBound)) – \(Self.dollars(range.upperBound))"
+        return TranslationWording.costRange(estimate, model: model)
     }
 
     func spentLabel(_ usage: TokenUsage?) -> String? {

@@ -12,10 +12,16 @@ public struct ExternalSubtitleRef: Codable, Hashable, Sendable, Identifiable {
     public var language: LanguageCode?
     public var format: SubtitleFormat
     public var addedAt: Date
+    /// Set when the library attached this file by itself because it sat next to the video in the
+    /// media folder ("Ep 01.en.srt" beside "Ep 01.mkv"): the file's path relative to the media
+    /// directory. nil for subtitles the person added. Absent from older library files.
+    public var sidecarPath: String?
 
-    public init(id: String, fileName: String, displayName: String, language: LanguageCode?, format: SubtitleFormat, addedAt: Date) {
+    public init(id: String, fileName: String, displayName: String, language: LanguageCode?, format: SubtitleFormat, addedAt: Date,
+                sidecarPath: String? = nil) {
         self.id = id; self.fileName = fileName; self.displayName = displayName
         self.language = language; self.format = format; self.addedAt = addedAt
+        self.sidecarPath = sidecarPath
     }
 }
 
@@ -106,7 +112,9 @@ public struct PlaybackMemory: Codable, Hashable, Sendable {
 public struct MediaItem: Codable, Hashable, Sendable, Identifiable {
     public var id: UUID
     public var title: String
-    /// File name inside the library's media directory.
+    /// File name inside the library's media directory. With a media folder the person fills
+    /// themselves (`LibraryStore.customMediaDirectory`) this can be a relative path with
+    /// sub-folders, separated by "/": "Show/Ep 01.mkv".
     public var fileName: String
     public var fileSize: Int64
     public var duration: TimeInterval?

@@ -19,6 +19,11 @@ final class AppServices {
     let translation: TranslationService
     /// Video import queue (Files picker, "Open in Sable") and lazy thumbnail/duration repair.
     let imports: ImportCoordinator
+    /// The Sable folder in Files (Documents): migration, rescans, sidecar subtitles.
+    /// Declared by the integrator (docs/FILES-AND-BATCH.md, Part 1) — keep this declaration.
+    let filesFolder: FilesFolderService
+    /// Batch subtitle translation queue (docs/FILES-AND-BATCH.md, Part 2) — keep this declaration.
+    let batch: BatchTranslationCoordinator
 
     /// Bumped whenever library contents change so list views refresh.
     var libraryRevision = 0
@@ -30,8 +35,11 @@ final class AppServices {
     /// asks which video to attach the first one to.
     var pendingSubtitleFiles: [URL] = []
 
-    init(root: URL) throws {
-        library = try LibraryStore(root: root)
+    /// `root` holds Sable's own data (library file, thumbnails, subtitles, translations).
+    /// `mediaDirectory` is where the videos live: the app passes its Documents folder, which the
+    /// Files app shows as "On My iPhone › Sable"; nil keeps them in `root/Media` (tests).
+    init(root: URL, mediaDirectory: URL? = nil) throws {
+        library = try LibraryStore(root: root, mediaDirectory: mediaDirectory)
         timing = TimingStore(fileURL: library.timingFileURL)
         settings = AppSettings()
         keychain = KeychainStore(service: "com.murisixz.sable")
@@ -40,6 +48,8 @@ final class AppServices {
         subtitles = SubtitleRepository(library: library, probe: probe)
         translation = TranslationService(library: library, settings: settings, keychain: keychain)
         imports = ImportCoordinator()
+        filesFolder = FilesFolderService()
+        batch = BatchTranslationCoordinator(storeURL: library.root.appendingPathComponent("batch.json"))
 
         if let issue = library.loadIssue {
             banner = issue.message
@@ -56,15 +66,22 @@ final class AppServices {
         return base.appendingPathComponent("Sable", isDirectory: true)
     }
 
+    /// The app's Documents folder: the Sable folder in the Files app, where every video is kept.
+    static var defaultMediaDirectory: URL {
+        FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+    }
+
     static func bootstrap() -> AppServices {
         #if DEBUG
         UITestSupport.prepareFileSystemIfNeeded(root: defaultRoot)
         #endif
         do {
-            let services = try AppServices(root: defaultRoot)
+            let services = try AppServices(root: defaultRoot, mediaDirectory: defaultMediaDirectory)
             #if DEBUG
             UITestSupport.configure(services)
             #endif
+            // Moves videos of earlier versions into the folder, scans it and starts watching it.
+            services.filesFolder.start(services: services)
             return services
         } catch {
             // Fall back to a temporary library so the app still launches and can report the problem.
@@ -81,16 +98,19 @@ final class AppServices {
 
     // MARK: Library actions
 
-    /// Removes an item with all its files and its subtitle timing.
+    /// Removes an item with all its files and its subtitle timing. The video file is deleted
+    /// from the Sable folder in Files too.
     func removeItem(id: UUID) throws {
         try library.remove(itemID: id)
         timing.removeAll(videoID: id)
         subtitles.forget(itemID: id)
+        filesFolder.itemWasRemoved(id, services: self)
         if playingItemID == id { playingItemID = nil }
         libraryDidChange()
     }
 
-    /// Queues videos for import (move when the file is a private copy, copy otherwise).
+    /// Queues videos for import into the Sable folder (move when the file is a private copy, copy
+    /// otherwise; a file that is already in the folder is used where it is).
     func importVideos(_ urls: [URL]) {
         imports.importVideos(urls, services: self)
     }
@@ -134,14 +154,37 @@ final class AppServices {
     // MARK: Files opened from other apps
 
     /// Entry point for `.onOpenURL`: videos are imported, subtitle files are attached to the
-    /// playing video, the only video, or a video the person picks.
+    /// playing video, the only video, or a video the person picks. A video tapped inside the
+    /// Sable folder in Files is already in the library's folder: it is played where it is.
     func handleOpenedURL(_ url: URL) {
         guard url.isFileURL else { return }
         switch LibraryFileNaming.kind(ofFileExtension: url.pathExtension) {
         case .subtitle:
             handleOpenedSubtitle(url)
         case .video, .unknown:
-            importVideos([url])
+            if let relativePath = ImportPaths.relativePath(of: url, inMediaDirectory: library.mediaDirectory) {
+                openVideoInPlace(url, relativePath: relativePath)
+            } else {
+                importVideos([url])
+            }
+        }
+    }
+
+    /// Nothing is copied: the folder is rescanned so the file has an entry, then that entry plays.
+    private func openVideoInPlace(_ url: URL, relativePath: String) {
+        Task {
+            await self.filesFolder.rescan(services: self, reason: .openedInPlace)
+            var entry = self.library.items.first { $0.fileName == relativePath }
+            if entry == nil, ImportPaths.isImportableVideo(url) {
+                // The scan left it out (still settling after a copy, or an unusual extension).
+                entry = try? self.library.registerExistingVideo(relativePath: relativePath)
+                if entry != nil { self.libraryDidChange() }
+            }
+            guard let opened = entry, !self.library.isMediaMissing(opened) else {
+                self.banner = "“\(url.lastPathComponent)” could not be opened as a video."
+                return
+            }
+            self.playingItemID = opened.id
         }
     }
 

@@ -113,11 +113,55 @@ struct LibraryProgressInfo: View {
     }
 }
 
-/// One library list row: thumbnail left, text right. The whole row plays the video.
+/// A row's part in select mode (nil outside it).
+struct LibraryRowSelection: Equatable {
+    var isSelected: Bool
+    /// A video whose file is missing cannot be selected.
+    var isSelectable: Bool = true
+}
+
+/// The square check drawn on rows and cards in select mode.
+struct LibrarySelectionMark: View {
+    let selection: LibraryRowSelection
+
+    var body: some View {
+        ZStack {
+            Rectangle().fill(selection.isSelected ? Palette.accent : Palette.background)
+            Rectangle().stroke(borderColor, lineWidth: 1)
+            if selection.isSelected { PixelIcon(.check, size: 14, color: Palette.onAccent) }
+        }
+        .frame(width: 22, height: 22)
+        .accessibilityHidden(true)
+    }
+
+    private var borderColor: Color {
+        if selection.isSelected { return Palette.accent }
+        return selection.isSelectable ? Palette.borderStrong : Palette.border
+    }
+}
+
+/// Accessibility text shared by the list row and the grid cell.
+enum LibraryRowAccessibility {
+    static func label(for item: MediaItem, isMissing: Bool) -> String {
+        let base = LibraryFormat.accessibilityLabel(for: item)
+        return isMissing ? "\(base), file missing" : base
+    }
+
+    static func hint(isMissing: Bool, selection: LibraryRowSelection?) -> String {
+        guard let selection else { return isMissing ? "The video file is missing" : "Plays the video" }
+        if !selection.isSelectable { return "The video file is missing, so it cannot be selected" }
+        return selection.isSelected ? "Removes the video from the selection" : "Adds the video to the selection"
+    }
+}
+
+/// One library list row: thumbnail left, text right. The whole row plays the video (in select
+/// mode it toggles the check instead). `isMissing`: the file is gone from the Sable folder.
 struct LibraryRow: View {
     let item: MediaItem
     let thumbnail: UIImage?
     let showResumeHint: Bool
+    var isMissing: Bool = false
+    var selection: LibraryRowSelection? = nil
     let onPlay: () -> Void
 
     @ScaledMetric(relativeTo: .body) private var thumbnailWidth: CGFloat = 128
@@ -125,11 +169,21 @@ struct LibraryRow: View {
     var body: some View {
         Button(action: onPlay) {
             HStack(alignment: .top, spacing: Spacing.sm) {
+                if let selection {
+                    LibrarySelectionMark(selection: selection)
+                        .padding(.top, Spacing.xxs)
+                }
                 LibraryThumbnail(image: thumbnail)
                     .frame(width: min(thumbnailWidth, 180))
+                    .opacity(isMissing ? 0.35 : 1)
                 VStack(alignment: .leading, spacing: Spacing.xxs + 2) {
                     LibraryTitleText(title: item.title)
+                        .opacity(isMissing ? 0.7 : 1)
+                    if isMissing {
+                        PixelTag("Missing", tint: Palette.danger)
+                    }
                     LibraryMetaLine(item: item)
+                        .opacity(isMissing ? 0.7 : 1)
                     LibraryProgressInfo(item: item, showResumeHint: showResumeHint)
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
@@ -139,8 +193,10 @@ struct LibraryRow: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .accessibilityLabel(LibraryFormat.accessibilityLabel(for: item))
-        .accessibilityHint("Plays the video")
+        .accessibilityLabel(LibraryRowAccessibility.label(for: item, isMissing: isMissing))
+        .accessibilityValue(isMissing ? "Missing" : "")
+        .accessibilityHint(LibraryRowAccessibility.hint(isMissing: isMissing, selection: selection))
+        .accessibilityAddTraits(selection?.isSelected == true ? .isSelected : [])
         .accessibilityIdentifier(AX.Library.item(item.title))
     }
 }
@@ -150,6 +206,8 @@ struct LibraryGridCell: View {
     let item: MediaItem
     let thumbnail: UIImage?
     let showResumeHint: Bool
+    var isMissing: Bool = false
+    var selection: LibraryRowSelection? = nil
     let onPlay: () -> Void
 
     var body: some View {
@@ -157,19 +215,30 @@ struct LibraryGridCell: View {
             VStack(alignment: .leading, spacing: Spacing.xs) {
                 ZStack(alignment: .bottom) {
                     LibraryThumbnail(image: thumbnail)
+                        .opacity(isMissing ? 0.35 : 1)
                     if item.progressFraction > 0 {
                         PixelProgressBar(value: item.progressFraction, height: 3)
                             .padding(1)
                             .accessibilityHidden(true)
                     }
                 }
+                .overlay(alignment: .topLeading) {
+                    if let selection {
+                        LibrarySelectionMark(selection: selection)
+                            .padding(Spacing.xxs)
+                    }
+                }
                 LibraryTitleText(title: item.title, lineLimit: 2)
+                    .opacity(isMissing ? 0.7 : 1)
                 HStack(spacing: 6) {
                     Text(item.duration.map(LibraryFormat.clock) ?? "--:--")
                         .font(Typo.mono)
                         .foregroundStyle(Palette.textSecondary)
                         .lineLimit(1)
                     PixelTag(LibraryFormat.containerTag(item), tint: Palette.textTertiary)
+                    if isMissing {
+                        PixelTag("Missing", tint: Palette.danger)
+                    }
                 }
                 if showResumeHint, let position = LibraryFormat.resumePosition(item) {
                     Text("Resume \(LibraryFormat.clock(position))")
@@ -182,8 +251,10 @@ struct LibraryGridCell: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .accessibilityLabel(LibraryFormat.accessibilityLabel(for: item))
-        .accessibilityHint("Plays the video")
+        .accessibilityLabel(LibraryRowAccessibility.label(for: item, isMissing: isMissing))
+        .accessibilityValue(isMissing ? "Missing" : "")
+        .accessibilityHint(LibraryRowAccessibility.hint(isMissing: isMissing, selection: selection))
+        .accessibilityAddTraits(selection?.isSelected == true ? .isSelected : [])
         .accessibilityIdentifier(AX.Library.item(item.title))
     }
 }

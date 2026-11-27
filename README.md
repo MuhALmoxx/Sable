@@ -21,10 +21,12 @@ No Sable account, no tracking, no Sable server. MIT-licensed.
 ## Contents
 
 [Features](#features) ·
+[The Sable folder in Files](#the-sable-folder-in-files) ·
 [Screenshots](#screenshots) ·
 [Formats and codecs](#format--codec-support) ·
 [Subtitles](#subtitles) ·
 [Translation](#translation) ·
+[Batch translation](#batch-translation) ·
 [Timing and guided sync](#timing--guided-sync) ·
 [Picture in Picture](#picture-in-picture) ·
 [Install the IPA](#installing-the-unsigned-ipa) ·
@@ -36,8 +38,9 @@ No Sable account, no tracking, no Sable server. MIT-licensed.
 ## Features
 
 **Library**
-- Import videos from the Files app. Sable copies them into its library, so files from iCloud Drive
-  or a USB drive stay playable.
+- Put videos into **Files › On My iPhone › Sable** and they are in the library
+  ([details](#the-sable-folder-in-files)), or import them with the picker: Sable then copies them
+  into that folder, so files from iCloud Drive or a USB drive stay playable.
 - Thumbnails, durations, watched-progress bars, search, and sorting by date added, last played,
   title, duration or size. Removing a video deletes its media, thumbnail, subtitle files,
   translated tracks, extracted-subtitle cache and timing (translation checkpoints and cached
@@ -71,6 +74,9 @@ No Sable account, no tracking, no Sable server. MIT-licensed.
   Pro plan. Requests count toward your ChatGPT usage limits (on Plus, the 5-hour limit is shared
   with other apps); it is not OpenAI API access, and Sable charges nothing. A confirmation comes
   before every job, and the usage limit offers Manage usage and Resume.
+- **Batch translation:** select several videos in the library and translate their subtitles
+  together with the same providers and settings; one confirmation for the whole batch. See
+  [Batch translation](#batch-translation).
 - Chunked with context and a glossary, validated line by line, resumable after cancel or crash,
   and cached.
 - Export the Arabic track as SRT, optionally with the current offset baked in and with RTL marks.
@@ -86,6 +92,34 @@ No Sable account, no tracking, no Sable server. MIT-licensed.
 - True-black OLED design with one amber accent, crisp integer-scaled pixel icons, and pixel fonts
   for the interface.
 - 44-pt touch targets, VoiceOver labels and Dynamic Type throughout.
+
+## The Sable folder in Files
+
+Sable keeps its videos in a folder you can see and fill yourself: open the **Files** app and go to
+**Browse › On My iPhone › Sable**.
+
+- **Add videos:** copy or move video files into that folder. Sub-folders work too (one per show,
+  for example). The videos are in Sable's library when you open Sable or come back to it; pull down
+  on the library to look again. They are played where they are; nothing is copied. A file that is
+  still being copied appears once the copy has finished.
+- **Subtitles:** a subtitle file next to a video, named like it, is attached by itself. For
+  `Episode 01.mkv` that is `Episode 01.srt`, `Episode 01.en.srt`, `Episode 01.ar.ass` or
+  `Episode 01_English.srt`. Sable works on its own copy; your file is not changed.
+- **Rename or move** a video inside the folder and it keeps its position, subtitles, translations
+  and timing.
+- **Delete** a video in Files and it leaves the library. If you had played it, or it has
+  subtitles or translations, it stays in the list marked *Missing* until the file is back or you
+  remove it.
+- **Remove** a video in Sable and its file is deleted from the folder.
+- Videos you import with the picker or send with "Open in Sable" are placed in the same folder.
+  Videos imported with an earlier version of Sable are moved there the first time this version
+  starts.
+- An empty folder holds a short `About this folder.txt`, because Files only shows an app's folder
+  when there is something in it. Settings › Storage has **Show in Files**.
+
+Not picked up: hidden files, files that are not videos, and folders more than 8 levels deep.
+This was verified on the simulator in CI ([docs/TESTING.md](docs/TESTING.md)), not on a physical
+iPhone.
 
 ## Screenshots
 
@@ -224,6 +258,48 @@ no OpenAI or ChatGPT logo.
 Details, including errors and the mock provider used by the tests:
 [docs/TRANSLATION.md](docs/TRANSLATION.md).
 
+## Batch translation
+
+Translate the subtitles of several videos, such as the episodes of a season, in one go.
+
+1. In the library, tap **Select** (next to the sort button) and tap the videos. **Select all**
+   takes every video shown. A video's menu (touch and hold) has **Select** too.
+2. Tap **Translate…**. Sable lists each video with the subtitle track it will translate, chosen
+   the same way as in the Translate sheet (the English default track, else the first English one).
+   Tap the track to choose another one of that video; turn a video's switch off to leave it out.
+   Videos without text subtitles are listed with the reason and left out.
+3. Choose the provider. It is the same list, model choice, API key and ChatGPT sign-in as for a
+   single video.
+4. Tap **Translate all**. Sable first reads the subtitles of every video. Apple on-device
+   translation then starts. Claude and the ChatGPT plan show **one confirmation for the whole
+   batch**: videos, lines and requests, and for Claude the estimated tokens and cost range.
+   Nothing is sent before you confirm.
+
+While it works:
+
+- **Keep Sable open.** iOS stops apps in the background; a batch that iOS stopped is paused and
+  continues by itself when you return to Sable. The screen stays awake while a batch runs.
+- With Claude or the ChatGPT plan you can close the sheet. A line above the library shows the
+  progress and opens the batch again. Apple on-device translation only runs while the sheet is
+  open, as for a single video; closing it pauses the batch.
+- **Cancel** stops after saving what is finished, and **Resume** continues from there. A video
+  that failed does not stop the others; **Retry failed** runs only those again.
+- A problem with the account (no or wrong API key, no credit, ChatGPT sign-in ended, plan limit
+  reached) pauses the whole batch with the message and button the Translate sheet shows, instead
+  of failing every video.
+- Videos that already have an Arabic translation are skipped. Turn **Skip videos that already have
+  an Arabic translation** off to translate them again.
+- If Sable is closed in the middle, the batch is still there at the next start, paused. With Claude
+  or the ChatGPT plan, **Resume** shows the confirmation again first.
+
+Each video's Arabic track is saved like a single translation and appears in its subtitles menu.
+The original subtitles and their timestamps are not changed, and a video that is playing keeps the
+track it shows. One video is translated at a time with Apple on-device and the ChatGPT plan, two
+with Claude.
+
+This was verified on the simulator in CI with the offline mock provider. It has not been run on a
+physical iPhone, and no batch has been sent to Claude or ChatGPT.
+
 ## Timing & guided sync
 
 **Positive offset = subtitles appear later.** Original cue times are never modified. The
@@ -351,7 +427,9 @@ Packages/SableKit/      Foundation-only Swift package, tested on Linux and macOS
   SubtitleKit/          cue model, SRT/VTT/ASS parsers, SRT writer, Matroska reader,
                         tx3g decoder, timing + sync math
   TranslationKit/       provider protocol, chunking, validation, resumable engine, Claude provider
-  LibraryKit/           media items, playback memory, library store, timing store
+  LibraryKit/           media items, playback memory, library store (with the rules for the
+                        Sable folder in Files: scan, rename/delete handling, sidecar subtitles),
+                        timing store
 AppTests/, UITests/     hosted unit tests and XCUITest journeys
 Fixtures/               ffmpeg-generated sample media + subtitles (Debug-only bundle)
 scripts/                fetch-vlckit.sh

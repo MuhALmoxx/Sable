@@ -5,6 +5,7 @@ import LibraryKit
 
 struct RootView: View {
     @Environment(AppServices.self) private var services
+    @Environment(\.scenePhase) private var scenePhase
 
     var body: some View {
         // Captured so a late write from a sheet that is going away cancels only its own file.
@@ -34,6 +35,12 @@ struct RootView: View {
         }
         .overlay(alignment: .top) { BannerToastHost() }
         .background(Palette.background.ignoresSafeArea())
+        .onChange(of: scenePhase) { _, phase in
+            // Back in Sable (from the Files app, say): the Sable folder may have changed.
+            if phase == .active {
+                Task { await services.filesFolder.rescan(services: services, reason: .becameActive) }
+            }
+        }
     }
 }
 

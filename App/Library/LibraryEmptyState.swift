@@ -25,6 +25,13 @@ struct LibraryEmptyState<Action: View>: View {
                         .fixedSize(horizontal: false, vertical: true)
                 }
                 action()
+                // The second way in: the app's folder in the Files app.
+                Text("Or put videos into Files › On My iPhone › Sable. They show up here.")
+                    .font(Typo.reading)
+                    .foregroundStyle(Palette.textSecondary)
+                    .multilineTextAlignment(.center)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .accessibilityIdentifier(AX.FilesFolder.emptyStateHint)
                 Text("MKV · MP4 · MOV · WEBM · AVI and more. Subtitles: SRT, VTT, ASS.")
                     .font(Typo.micro)
                     .tracking(0.5)

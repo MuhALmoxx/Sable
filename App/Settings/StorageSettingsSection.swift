@@ -12,6 +12,17 @@ struct StorageSettingsSection: View {
 
     var body: some View {
         SettingsGroup("Storage", footer: "Clearing caches never deletes videos, imported subtitles or translations. Thumbnails are redrawn and embedded subtitles re-read when needed.") {
+            // Where the videos are: the app's Documents folder, visible in the Files app.
+            SettingsItem("Videos are in Files › On My iPhone › Sable",
+                         detail: "Put video files into that folder, in sub-folders if you like, and they appear in Sable. Removing a video in Sable deletes its file from the folder.") {
+                Button("Show in Files") { services.filesFolder.openInFiles(services: services) }
+                    .buttonStyle(PixelButtonStyle(kind: .secondary))
+                    .accessibilityHint("Opens the Files app at the Sable folder")
+                    .accessibilityIdentifier(AX.FilesFolder.showInFiles)
+            }
+            .accessibilityElement(children: .contain)
+            .accessibilityIdentifier(AX.FilesFolder.settingsRow)
+            SettingsDivider()
             if let usage {
                 SettingsValueRow(title: "Total", value: LibraryFormat.byteCount(usage.total), axID: AX.Settings.storageTotal)
                 ForEach(Self.breakdown(usage), id: \.title) { line in
@@ -68,8 +79,10 @@ struct StorageSettingsSection: View {
 
     private func refresh() async {
         let root = services.library.root
+        // The videos are in the Sable folder (Documents), not under the library root.
+        let mediaDirectory = services.library.customMediaDirectory
         let measured = await Task.detached(priority: .utility) {
-            LibraryStore.measureStorage(root: root)
+            LibraryStore.measureStorage(root: root, mediaDirectory: mediaDirectory)
         }.value
         usage = measured
     }

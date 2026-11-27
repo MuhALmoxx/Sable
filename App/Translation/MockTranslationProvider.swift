@@ -9,7 +9,9 @@ import TranslationKit
 // the bundled UITestFixtures/reference-translations.ar.json, falling back to "\u{200F}[ع] " + text.
 // Chunk size 3 and a per-chunk delay (launch argument `-mockTranslationDelay <seconds>`, default
 // 0.4) make progress, cancel and resume observable. `-mockTranslationPaid` marks it as paid so
-// the confirmation step can be exercised without a real API key.
+// the confirmation step can be exercised without a real API key. A request that contains the
+// failure marker (`defaultFailureMarker`, or the text after `-mockTranslationFail`) is declined,
+// so a test can make one video of a batch fail while the others go on.
 struct MockTranslationProvider: TranslationProvider {
     static let providerID = "mock-ui-tests"
     /// Loaded once (reads the bundled reference file).
@@ -17,11 +19,17 @@ struct MockTranslationProvider: TranslationProvider {
     let modelID = "mock-reference-v1"
     let delay: TimeInterval
     let isPaid: Bool
+    /// A line containing this text makes its request fail (an item-level error).
+    let failureMarker: String
     private let reference: [String: String]
+
+    static let defaultFailureMarker = "[[mock-fail]]"
 
     init(arguments: [String] = ProcessInfo.processInfo.arguments, bundle: Bundle = .main) {
         delay = Self.argumentValue("-mockTranslationDelay", in: arguments).flatMap(Double.init) ?? 0.4
         isPaid = arguments.contains("-mockTranslationPaid")
+        let marker = Self.argumentValue("-mockTranslationFail", in: arguments) ?? ""
+        failureMarker = marker.isEmpty ? Self.defaultFailureMarker : marker
         reference = Self.loadReference(bundle: bundle)
     }
 
@@ -37,6 +45,9 @@ struct MockTranslationProvider: TranslationProvider {
     func translate(_ request: TranslationChunkRequest) async throws -> TranslationChunkResponse {
         if delay > 0 { try await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000)) }
         try Task.checkCancellation()
+        if request.units.contains(where: { $0.text.contains(failureMarker) }) {
+            throw TranslationError.refused("Mock failure: this track is marked to fail.")
+        }
         var out: [String: String] = [:]
         for unit in request.units {
             let plain = TextCleanup.stripInlineTags(unit.text)

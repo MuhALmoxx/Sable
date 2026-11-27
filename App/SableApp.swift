@@ -19,7 +19,8 @@ struct SableApp: App {
                 .preferredColorScheme(.dark)
                 .tint(Palette.accent)
                 // Videos and subtitle files shared to Sable ("Open in…", Files, AirDrop) arrive
-                // as private copies in Documents/Inbox; they are moved into the library.
+                // as private copies in Documents/Inbox; they are moved into the library. A video
+                // tapped inside the Sable folder in Files arrives in place and is played there.
                 .onOpenURL { url in
                     services.handleOpenedURL(url)
                 }

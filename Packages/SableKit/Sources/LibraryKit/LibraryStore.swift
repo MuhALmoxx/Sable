@@ -5,20 +5,30 @@ import SubtitleKit
 
 /// On-disk layout under `root` (Application Support/Sable in the app):
 ///   library.json          — {"version": 1, "items": [MediaItem]}
-///   Media/                — imported video files
+///   Media/                — imported video files (the default media directory)
 ///   Subtitles/            — imported subtitle files and translated documents (JSON)
 ///   Thumbnails/           — JPEG thumbnails
 ///   Extracted/<itemID>/   — cached embedded-subtitle extractions (JSON SubtitleDocument)
 ///   Translations/         — TranslationEngine store (checkpoints + completed cache)
 ///   timing.json           — TimingStore
+///
+/// The videos can live somewhere else: pass `mediaDirectory` (the iPhone app passes its Documents
+/// folder, which the Files app shows as "On My iPhone › Sable"). `root/Media` is then only the
+/// *legacy* directory, where earlier versions kept the videos: `mediaURL(for:)` still finds a
+/// file there until `migrateLegacyMedia()` has moved it. A custom media directory belongs to the
+/// person, not to Sable: files appear, move and disappear there without the library being told,
+/// so the app calls `scanMediaDirectory` (off the main actor) and `reconcile(with:)` to follow.
+///
 /// Not thread-safe: use from one actor (the app uses it on the main actor). Writes are atomic.
-/// The static helpers (`transferFile`, `measureStorage`) touch only the file system and may run
-/// off the main actor.
+/// The static helpers (`transferFile`, `measureStorage`, `scanMediaDirectory`) touch only the file
+/// system and may run off the main actor.
 public final class LibraryStore {
     public static let currentVersion = 1
 
     public let root: URL
-    public private(set) var items: [MediaItem] = []
+    /// Where the videos live when that is not `root/Media`; nil in the default configuration.
+    public let customMediaDirectory: URL?
+    public internal(set) var items: [MediaItem] = []
     /// Set when library.json was damaged at launch (the app shows a one-time banner).
     public private(set) var loadIssue: LibraryLoadIssue?
     /// Video files found in Media/ without a library entry and re-added at launch.
@@ -27,34 +37,72 @@ public final class LibraryStore {
     public var didRecoverFromCorruption: Bool { loadIssue != nil }
 
     public var libraryFileURL: URL { root.appendingPathComponent("library.json") }
-    public var mediaDirectory: URL { root.appendingPathComponent("Media", isDirectory: true) }
+    /// The folder video files are imported into and looked up in.
+    public var mediaDirectory: URL { customMediaDirectory ?? legacyMediaDirectory }
+    /// `root/Media`: the media directory itself by default; with a custom media directory, the
+    /// place earlier versions stored videos in.
+    public var legacyMediaDirectory: URL { root.appendingPathComponent("Media", isDirectory: true) }
+    public var usesCustomMediaDirectory: Bool { customMediaDirectory != nil }
     public var subtitlesDirectory: URL { root.appendingPathComponent("Subtitles", isDirectory: true) }
     public var thumbnailsDirectory: URL { root.appendingPathComponent("Thumbnails", isDirectory: true) }
     public var extractedDirectory: URL { root.appendingPathComponent("Extracted", isDirectory: true) }
     public var translationsDirectory: URL { root.appendingPathComponent("Translations", isDirectory: true) }
     public var timingFileURL: URL { root.appendingPathComponent("timing.json") }
 
-    private let fileManager: FileManager
-    private let now: () -> Date
+    let fileManager: FileManager
+    let now: () -> Date
 
     public convenience init(root: URL) throws {
-        try self.init(root: root, fileManager: .default, now: Date.init)
+        try self.init(root: root, mediaDirectory: nil, fileManager: .default, now: Date.init)
     }
 
     /// `now` is injectable for tests (corrupt-file timestamps, addedAt).
-    public init(root: URL, fileManager: FileManager, now: @escaping () -> Date) throws {
+    public convenience init(root: URL, fileManager: FileManager, now: @escaping () -> Date) throws {
+        try self.init(root: root, mediaDirectory: nil, fileManager: fileManager, now: now)
+    }
+
+    /// `mediaDirectory: nil` keeps the videos in `root/Media` and re-adopts files found there
+    /// without an entry, exactly as before. With a custom media directory nothing is scanned
+    /// here: the caller runs `migrateLegacyMedia()`, then `scanMediaDirectory` + `reconcile`.
+    public init(root: URL, mediaDirectory: URL? = nil, fileManager: FileManager = .default,
+                now: @escaping () -> Date = Date.init) throws {
         self.root = root
+        let legacy = root.appendingPathComponent("Media", isDirectory: true)
+        if let mediaDirectory, mediaDirectory.standardizedFileURL.path != legacy.standardizedFileURL.path {
+            self.customMediaDirectory = mediaDirectory
+        } else {
+            self.customMediaDirectory = nil
+        }
         self.fileManager = fileManager
         self.now = now
         try createDirectories()
         try load()
-        adoptOrphanedMedia()
+        if customMediaDirectory == nil {
+            adoptOrphanedMedia()
+        } else {
+            // Leftovers of imports that were interrupted mid-copy (never a finished file).
+            Self.removeInterruptedTransfers(in: self.mediaDirectory, onlyGeneratedNames: true, fileManager: fileManager)
+            Self.removeInterruptedTransfers(in: legacyMediaDirectory, onlyGeneratedNames: false, fileManager: fileManager)
+        }
     }
 
     // MARK: Lookup
 
     public func item(id: UUID) -> MediaItem? { items.first { $0.id == id } }
-    public func mediaURL(for item: MediaItem) -> URL { mediaDirectory.appendingPathComponent(item.fileName) }
+
+    /// Where the item's video is. With a custom media directory, a file that has not been moved
+    /// out of the legacy directory yet is found there.
+    public func mediaURL(for item: MediaItem) -> URL {
+        let primary = mediaDirectory.appendingPathComponent(item.fileName)
+        guard customMediaDirectory != nil, !fileManager.fileExists(atPath: primary.path) else { return primary }
+        let legacy = legacyMediaDirectory.appendingPathComponent(item.fileName)
+        return fileManager.fileExists(atPath: legacy.path) ? legacy : primary
+    }
+
+    /// True when the item's video file is not where the library expects it.
+    public func isMediaMissing(_ item: MediaItem) -> Bool {
+        !fileManager.fileExists(atPath: mediaURL(for: item).path)
+    }
 
     public func thumbnailURL(for item: MediaItem) -> URL? {
         item.thumbnailFileName.map { thumbnailsDirectory.appendingPathComponent($0) }
@@ -87,11 +135,13 @@ public final class LibraryStore {
         return try registerImportedVideo(transferred, originalFileName: sourceName)
     }
 
-    /// Second half of an import whose file was already placed in Media/ by `transferFile`
-    /// (typically off the main actor). Appends and saves the item; on a failed save the file is
-    /// deleted again so nothing is left orphaned.
+    /// Second half of an import whose file was already placed in the media directory by
+    /// `transferFile` (typically off the main actor). Appends and saves the item; on a failed save
+    /// the file is deleted again so nothing is left orphaned. A file name that already has an
+    /// entry returns that entry, so an import and a rescan can never make two entries for one file.
     @discardableResult
     public func registerImportedVideo(_ file: TransferredFile, originalFileName: String? = nil) throws -> MediaItem {
+        if let existing = items.first(where: { $0.fileName == file.fileName }) { return existing }
         let item = MediaItem(
             title: LibraryFileNaming.title(fromFileName: originalFileName ?? file.fileName),
             fileName: file.fileName,
@@ -104,6 +154,34 @@ public final class LibraryStore {
         } catch {
             items.removeAll { $0.id == item.id }
             try? fileManager.removeItem(at: mediaDirectory.appendingPathComponent(file.fileName))
+            throw error
+        }
+        return item
+    }
+
+    /// Adds an entry for a video that already sits in the media directory (opened in place from
+    /// the Files app, say) at `relativePath` ("Show/Ep 01.mkv"). Returns the existing entry when
+    /// there is one. The file is never copied, moved or deleted, also not when saving fails.
+    @discardableResult
+    public func registerExistingVideo(relativePath: String) throws -> MediaItem {
+        if let existing = items.first(where: { $0.fileName == relativePath }) { return existing }
+        let name = (relativePath as NSString).lastPathComponent
+        let path = mediaDirectory.appendingPathComponent(relativePath).path
+        guard let attributes = try? fileManager.attributesOfItem(atPath: path),
+              Self.fileType(of: attributes) == .typeRegular else {
+            throw LibraryError.fileNotFound(name)
+        }
+        let item = MediaItem(
+            title: LibraryFileNaming.title(fromFileName: name),
+            fileName: relativePath,
+            fileSize: Self.fileSize(of: attributes),
+            addedAt: (attributes[.creationDate] as? Date) ?? (attributes[.modificationDate] as? Date) ?? now()
+        )
+        items.append(item)
+        do {
+            try save()
+        } catch {
+            items.removeAll { $0.id == item.id }
             throw error
         }
         return item
@@ -192,6 +270,11 @@ public final class LibraryStore {
     /// name ("movie.ar.srt"), falling back to the language the parser reports.
     @discardableResult
     public func attachSubtitle(from url: URL, to itemID: UUID, copy: Bool) throws -> ExternalSubtitleRef {
+        try attachSubtitle(from: url, to: itemID, copy: copy, sidecarPath: nil)
+    }
+
+    /// `sidecarPath` marks a file the library attached by itself (see `attachSidecar`).
+    func attachSubtitle(from url: URL, to itemID: UUID, copy: Bool, sidecarPath: String?) throws -> ExternalSubtitleRef {
         guard let index = items.firstIndex(where: { $0.id == itemID }) else { throw LibraryError.itemNotFound }
         let sourceName = url.lastPathComponent
         if let size = (try? fileManager.attributesOfItem(atPath: url.path)[.size] as? NSNumber)?.int64Value,
@@ -222,7 +305,8 @@ public final class LibraryStore {
             displayName: displayBase.isEmpty ? sourceName : displayBase,
             language: LibraryFileNaming.guessLanguage(fromFileName: sourceName) ?? validated.language,
             format: validated.format,
-            addedAt: now()
+            addedAt: now(),
+            sidecarPath: sidecarPath
         )
         items[index].externalSubtitles.append(ref)
         do {
@@ -417,6 +501,19 @@ public final class LibraryStore {
             throw error
         }
         try? fileManager.removeItem(at: mediaURL(for: item))
+        deleteOwnedFiles(of: item)
+    }
+
+    /// Deletes what the library itself made for an item: thumbnails, attached subtitle copies,
+    /// translations and extractions. Never touches the video file.
+    func deleteOwnedFiles(of item: MediaItem) {
+        deleteThumbnails(of: item)
+        for ref in item.externalSubtitles { try? fileManager.removeItem(at: subtitleURL(for: ref)) }
+        for ref in item.translatedSubtitles { try? fileManager.removeItem(at: translationURL(for: ref)) }
+        try? fileManager.removeItem(at: extractedDirectory(for: item.id))
+    }
+
+    func deleteThumbnails(of item: MediaItem) {
         if let thumb = thumbnailURL(for: item) { try? fileManager.removeItem(at: thumb) }
         // Thumbnails written under the item's id but not (yet) recorded on the item.
         if let names = try? fileManager.contentsOfDirectory(atPath: thumbnailsDirectory.path) {
@@ -424,9 +521,6 @@ public final class LibraryStore {
                 try? fileManager.removeItem(at: thumbnailsDirectory.appendingPathComponent(name))
             }
         }
-        for ref in item.externalSubtitles { try? fileManager.removeItem(at: subtitleURL(for: ref)) }
-        for ref in item.translatedSubtitles { try? fileManager.removeItem(at: translationURL(for: ref)) }
-        try? fileManager.removeItem(at: extractedDirectory(for: item.id))
     }
 
     // MARK: Caches
@@ -471,7 +565,20 @@ public final class LibraryStore {
         public var total: Int64 { media + subtitles + thumbnails + extracted + translations + other }
     }
 
-    public func storageUsage() -> StorageUsage { Self.measureStorage(root: root) }
+    public func storageUsage() -> StorageUsage { Self.measureStorage(root: root, mediaDirectory: customMediaDirectory) }
+
+    /// Like `measureStorage(root:)`, and the video files in a custom media directory count as
+    /// `media` too (other files the person keeps in that folder are not Sable's and are left out).
+    /// File-system walk; safe to call off the main actor.
+    public static func measureStorage(root: URL, mediaDirectory: URL?) -> StorageUsage {
+        var usage = measureStorage(root: root)
+        guard let mediaDirectory else { return usage }
+        let legacy = root.appendingPathComponent("Media", isDirectory: true)
+        guard mediaDirectory.standardizedFileURL.path != legacy.standardizedFileURL.path else { return usage }
+        let snapshot = scanMediaDirectory(mediaDirectory, now: Date(), minimumAge: 0)
+        usage.media += snapshot.videos.reduce(Int64(0)) { $0 + $1.size }
+        return usage
+    }
 
     /// File-system walk; safe to call off the main actor.
     public static func measureStorage(root: URL) -> StorageUsage {
@@ -511,9 +618,18 @@ public final class LibraryStore {
     }
 
     private static func isRegularFile(_ attributes: [FileAttributeKey: Any]) -> Bool {
-        if let type = attributes[.type] as? FileAttributeType { return type == .typeRegular }
-        if let raw = attributes[.type] as? String { return raw == FileAttributeType.typeRegular.rawValue }
-        return false
+        fileType(of: attributes) == .typeRegular
+    }
+
+    /// The item's own type (a symbolic link is reported as a link, not as what it points to).
+    static func fileType(of attributes: [FileAttributeKey: Any]) -> FileAttributeType? {
+        if let type = attributes[.type] as? FileAttributeType { return type }
+        if let raw = attributes[.type] as? String { return FileAttributeType(rawValue: raw) }
+        return nil
+    }
+
+    static func fileSize(of attributes: [FileAttributeKey: Any]) -> Int64 {
+        (attributes[.size] as? NSNumber)?.int64Value ?? 0
     }
 
     // MARK: Persistence
@@ -562,7 +678,7 @@ public final class LibraryStore {
         try write(data, to: libraryFileURL)
     }
 
-    private func write(_ data: Data, to url: URL) throws {
+    func write(_ data: Data, to url: URL) throws {
         do {
             try data.write(to: url, options: .atomic)
         } catch {
@@ -650,30 +766,28 @@ public final class LibraryStore {
         return name
     }
 
-    /// Re-adds video files that sit in Media/ without an entry (after a damaged library file, or
+    /// Re-adds files that sit in `root/Media` without an entry (after a damaged library file, or
     /// an import interrupted between copying and saving). Leftover ".partial-" files are deleted.
+    /// Default configuration only; the same scan + reconcile code a custom media directory uses,
+    /// restricted to what this always did: top level only, any file type, links to files count,
+    /// and nothing is pruned, relinked or resized.
     private func adoptOrphanedMedia() {
-        guard let names = try? fileManager.contentsOfDirectory(atPath: mediaDirectory.path) else { return }
-        let known = Set(items.map(\.fileName))
-        var adopted = 0
-        for name in names.sorted() {
-            let url = mediaDirectory.appendingPathComponent(name)
-            if name.hasPrefix(".partial-") {
-                try? fileManager.removeItem(at: url)
-                continue
-            }
-            guard !name.hasPrefix("."), !known.contains(name) else { continue }
-            var isDirectory: ObjCBool = false
-            guard fileManager.fileExists(atPath: url.path, isDirectory: &isDirectory), !isDirectory.boolValue else { continue }
-            let attributes = try? fileManager.attributesOfItem(atPath: url.path)
-            let size = (attributes?[.size] as? NSNumber)?.int64Value ?? 0
-            let added = (attributes?[.creationDate] as? Date) ?? (attributes?[.modificationDate] as? Date) ?? now()
-            items.append(MediaItem(title: LibraryFileNaming.title(fromFileName: name), fileName: name,
-                                   fileSize: size, addedAt: added))
-            adopted += 1
+        Self.removeInterruptedTransfers(in: mediaDirectory, onlyGeneratedNames: false, fileManager: fileManager)
+        let snapshot = Self.scanMediaDirectory(mediaDirectory, now: now(), minimumAge: 0, options: .flatAnyFile,
+                                               fileManager: fileManager)
+        let result = reconcile(with: snapshot, policy: .adoptOnly, protectedIDs: [])
+        adoptedOrphanCount = result.added.count
+    }
+
+    /// Deletes ".partial-…" files `transferFile` left at the top level of `directory` when an
+    /// import was interrupted. In a folder the person also uses, only names `transferFile`
+    /// generates (".partial-<UUID>…") are touched.
+    static func removeInterruptedTransfers(in directory: URL, onlyGeneratedNames: Bool, fileManager: FileManager) {
+        guard let names = try? fileManager.contentsOfDirectory(atPath: directory.path) else { return }
+        let prefix = ".partial-"
+        for name in names where name.hasPrefix(prefix) {
+            if onlyGeneratedNames, UUID(uuidString: String(name.dropFirst(prefix.count).prefix(36))) == nil { continue }
+            try? fileManager.removeItem(at: directory.appendingPathComponent(name))
         }
-        guard adopted > 0 else { return }
-        adoptedOrphanCount = adopted
-        try? save()
     }
 }

@@ -13,6 +13,11 @@ struct LibraryScreen: View {
     @State private var renameItemID: UUID?
     @State private var renameText = ""
     @State private var removalTarget: MediaItem?
+    /// Select mode: tapping a video toggles its check instead of playing it.
+    @State private var isSelecting = false
+    @State private var selection: Set<UUID> = []
+    /// The batch translation sheet (a new selection, or the current batch).
+    @State private var batchSheet: BatchSheetRequest?
     @FocusState private var searchFocused: Bool
 
     var body: some View {
@@ -21,18 +26,12 @@ struct LibraryScreen: View {
         let allItems = services.library.items
         let items = LibraryQuery.apply(allItems, search: search, sort: services.settings.librarySort)
         let jobs = services.imports.jobs
+        // Videos whose file is gone from the Sable folder: dimmed, tagged, not selectable.
+        let missing = services.filesFolder.missingItemIDs
 
-        VStack(spacing: 0) {
-            header(count: allItems.count, isEmpty: allItems.isEmpty)
-            if !allItems.isEmpty {
-                searchBar
-                    .padding(.horizontal, Spacing.md)
-                    .padding(.bottom, Spacing.sm)
-            }
-            Rectangle().fill(Palette.border).frame(height: 1)
-            content(items: items, allItems: allItems, jobs: jobs)
-        }
-        .background(Palette.background.ignoresSafeArea())
+        column(items: items, allItems: allItems, jobs: jobs, missing: missing)
+            .modifier(LibraryBatchHooks(services: services, missing: missing, selection: $selection,
+                                        batchSheet: $batchSheet, onStarted: { endSelection() }))
         .toolbar(.hidden, for: .navigationBar)
         .navigationDestination(isPresented: $showSettings) { SettingsScreen() }
         .sheet(isPresented: $showVideoPicker) {
@@ -66,10 +65,39 @@ struct LibraryScreen: View {
                 .accessibilityIdentifier(AX.Library.remove)
             Button("Cancel", role: .cancel) { removalTarget = nil }
         } message: { _ in
-            Text("Deletes the video, its subtitles, translations and timing from Sable on this iPhone. The original in Files is not touched.")
+            Text("Deletes the video file from the Sable folder in Files, together with its subtitles, translations and timing in Sable. This cannot be undone.")
         }
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier(AX.Library.screen)
+    }
+
+    /// Header, search row, batch strip, the videos and (in select mode) the selection bar.
+    private func column(items: [MediaItem], allItems: [MediaItem], jobs: [ImportCoordinator.Job],
+                        missing: Set<UUID>) -> some View {
+        let selectable = items.filter { !missing.contains($0.id) }.map(\.id)
+        return VStack(spacing: 0) {
+            header(count: allItems.count, isEmpty: allItems.isEmpty)
+            if !allItems.isEmpty {
+                searchBar
+                    .padding(.horizontal, Spacing.md)
+                    .padding(.bottom, Spacing.sm)
+            }
+            Rectangle().fill(Palette.border).frame(height: 1)
+            if let batch = services.batch.queue {
+                BatchTranslationStrip(queue: batch,
+                                      onOpen: { resume in openBatch(resume: resume) },
+                                      onDismiss: { services.batch.discard() })
+            }
+            content(items: items, allItems: allItems, jobs: jobs, missing: missing)
+            if isSelecting {
+                LibrarySelectionBar(selectedCount: selection.count,
+                                    selectableCount: selectable.count,
+                                    onSelectAll: { selection.formUnion(selectable) },
+                                    onTranslate: { translateSelection(in: items) },
+                                    onDone: { endSelection() })
+            }
+        }
+        .background(Palette.background.ignoresSafeArea())
     }
 
     // MARK: Header
@@ -128,7 +156,7 @@ struct LibraryScreen: View {
             showSettings = true
         }
         .accessibilityIdentifier(AX.Library.settings)
-        if !isEmpty {
+        if !isEmpty, !isSelecting {
             importButton(title: "Import")
         }
     }
@@ -175,7 +203,29 @@ struct LibraryScreen: View {
             .pixelPanel(fill: Palette.surface, border: searchFocused ? Palette.borderStrong : Palette.border)
 
             sortMenu
+            selectToggle
         }
+    }
+
+    /// Enters select mode ("Select") and leaves it ("Done").
+    private var selectToggle: some View {
+        Button {
+            if isSelecting { endSelection() } else { beginSelection() }
+        } label: {
+            Text(isSelecting ? "Done" : "Select")
+                .font(Typo.callout)
+                .foregroundStyle(isSelecting ? Palette.accent : Palette.textPrimary)
+                .lineLimit(1)
+                .padding(.horizontal, Spacing.sm)
+                .frame(minHeight: Spacing.touch)
+                .pixelPanel(fill: Palette.surface, border: isSelecting ? Palette.accent : Palette.border)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(isSelecting ? "Done selecting" : "Select videos")
+        .accessibilityHint(isSelecting ? "Leaves select mode" : "Selects several videos to translate their subtitles together")
+        .accessibilityAddTraits(isSelecting ? .isSelected : [])
+        .accessibilityIdentifier(AX.LibrarySelection.toggle)
     }
 
     private var sortMenu: some View {
@@ -220,16 +270,28 @@ struct LibraryScreen: View {
     // MARK: Content
 
     @ViewBuilder
-    private func content(items: [MediaItem], allItems: [MediaItem], jobs: [ImportCoordinator.Job]) -> some View {
+    private func content(items: [MediaItem], allItems: [MediaItem], jobs: [ImportCoordinator.Job],
+                         missing: Set<UUID>) -> some View {
         if allItems.isEmpty && jobs.isEmpty {
             LibraryEmptyState { importButton(title: "Import a video from Files") }
         } else if items.isEmpty && jobs.isEmpty {
             noResults
         } else if services.settings.libraryUsesGrid {
-            grid(items: items, jobs: jobs)
+            grid(items: items, jobs: jobs, missing: missing)
         } else {
-            list(items: items, jobs: jobs)
+            list(items: items, jobs: jobs, missing: missing)
         }
+    }
+
+    /// The check of a row in select mode; nil outside it.
+    private func rowSelection(_ item: MediaItem, missing: Set<UUID>) -> LibraryRowSelection? {
+        guard isSelecting else { return nil }
+        return LibraryRowSelection(isSelected: selection.contains(item.id), isSelectable: !missing.contains(item.id))
+    }
+
+    /// Pull to refresh: look into the Sable folder in Files again.
+    private func refreshFromFiles() async {
+        await services.filesFolder.rescan(services: services, reason: .manual)
     }
 
     private var noResults: some View {
@@ -246,7 +308,7 @@ struct LibraryScreen: View {
         .accessibilityIdentifier(AX.Library.noResults)
     }
 
-    private func list(items: [MediaItem], jobs: [ImportCoordinator.Job]) -> some View {
+    private func list(items: [MediaItem], jobs: [ImportCoordinator.Job], missing: Set<UUID>) -> some View {
         List {
             ForEach(jobs) { job in
                 ImportJobRow(job: job) { services.imports.dismiss(job.id) }
@@ -256,7 +318,9 @@ struct LibraryScreen: View {
             }
             ForEach(items) { item in
                 LibraryRow(item: item, thumbnail: services.thumbnails.image(for: item),
-                           showResumeHint: services.settings.resumePlayback) { play(item) }
+                           showResumeHint: services.settings.resumePlayback,
+                           isMissing: missing.contains(item.id),
+                           selection: rowSelection(item, missing: missing)) { activate(item, missing: missing) }
                     .listRowInsets(EdgeInsets(top: 0, leading: Spacing.md, bottom: 0, trailing: Spacing.md))
                     .listRowBackground(Palette.background)
                     .listRowSeparatorTint(Palette.border)
@@ -286,9 +350,10 @@ struct LibraryScreen: View {
         .background(Palette.background)
         .scrollDismissesKeyboard(.immediately)
         .environment(\.defaultMinListRowHeight, Spacing.touch)
+        .refreshable { await refreshFromFiles() }
     }
 
-    private func grid(items: [MediaItem], jobs: [ImportCoordinator.Job]) -> some View {
+    private func grid(items: [MediaItem], jobs: [ImportCoordinator.Job], missing: Set<UUID>) -> some View {
         ScrollView {
             VStack(spacing: Spacing.sm) {
                 ForEach(jobs) { job in
@@ -301,7 +366,9 @@ struct LibraryScreen: View {
                           alignment: .leading, spacing: Spacing.lg) {
                     ForEach(items) { item in
                         LibraryGridCell(item: item, thumbnail: services.thumbnails.image(for: item),
-                                        showResumeHint: services.settings.resumePlayback) { play(item) }
+                                        showResumeHint: services.settings.resumePlayback,
+                                        isMissing: missing.contains(item.id),
+                                        selection: rowSelection(item, missing: missing)) { activate(item, missing: missing) }
                             .contextMenu { itemMenu(item) }
                             .accessibilityActions { accessibilityActions(item) }
                             .task(id: item.id) {
@@ -313,10 +380,15 @@ struct LibraryScreen: View {
             .padding(Spacing.md)
         }
         .scrollDismissesKeyboard(.immediately)
+        .refreshable { await refreshFromFiles() }
     }
 
     @ViewBuilder
     private func itemMenu(_ item: MediaItem) -> some View {
+        if !services.filesFolder.missingItemIDs.contains(item.id) {
+            Button("Select") { beginSelection(with: item) }
+                .accessibilityIdentifier(AX.LibrarySelection.menuSelect)
+        }
         Button("Rename") { beginRename(item) }
             .accessibilityIdentifier(AX.Library.rename)
         Button("Add subtitle file") { subtitleTarget = item }
@@ -332,12 +404,57 @@ struct LibraryScreen: View {
 
     @ViewBuilder
     private func accessibilityActions(_ item: MediaItem) -> some View {
+        if !services.filesFolder.missingItemIDs.contains(item.id) {
+            Button("Select") { beginSelection(with: item) }
+        }
         Button("Rename") { beginRename(item) }
         Button("Add subtitle file") { subtitleTarget = item }
         if hasProgress(item) {
             Button("Mark as unwatched") { markUnwatched(item) }
         }
         Button("Remove") { removalTarget = item }
+    }
+
+    // MARK: Selection and batch translation
+
+    private func beginSelection(with item: MediaItem? = nil) {
+        searchFocused = false
+        isSelecting = true
+        if let item { selection.insert(item.id) }
+    }
+
+    private func endSelection() {
+        isSelecting = false
+        selection.removeAll()
+    }
+
+    /// A tap on a row or card: toggles its check in select mode, plays the video otherwise.
+    private func activate(_ item: MediaItem, missing: Set<UUID>) {
+        guard isSelecting else {
+            play(item)
+            return
+        }
+        if selection.contains(item.id) {
+            selection.remove(item.id)
+        } else if !missing.contains(item.id) {
+            selection.insert(item.id)
+        }
+    }
+
+    /// "Translate…": the selected videos, in the order they are shown.
+    private func translateSelection(in items: [MediaItem]) {
+        let shown = items.map(\.id).filter { selection.contains($0) }
+        let hidden = services.library.items.map(\.id).filter { selection.contains($0) && !shown.contains($0) }
+        let chosen = shown + hidden
+        guard !chosen.isEmpty else { return }
+        searchFocused = false
+        batchSheet = BatchSheetRequest(videoIDs: chosen)
+    }
+
+    /// The strip: look at the batch, or continue it once its sheet is on screen.
+    private func openBatch(resume: Bool) {
+        searchFocused = false
+        batchSheet = BatchSheetRequest(resume: resume)
     }
 
     // MARK: Actions
@@ -398,5 +515,43 @@ struct LibraryScreen: View {
 
     private var removalPresented: Binding<Bool> {
         Binding(get: { removalTarget != nil }, set: { if !$0 { removalTarget = nil } })
+    }
+}
+
+/// What the library does for batch translation besides drawing: connects the coordinator, keeps
+/// the selection and the batch in step with the library, and presents the batch sheet.
+private struct LibraryBatchHooks: ViewModifier {
+    let services: AppServices
+    let missing: Set<UUID>
+    @Binding var selection: Set<UUID>
+    @Binding var batchSheet: BatchSheetRequest?
+    let onStarted: () -> Void
+
+    func body(content: Content) -> some View {
+        content
+            .task { services.batch.attach(services) }
+            .onChange(of: services.libraryRevision) { _, _ in
+                libraryChanged()
+            }
+            .onChange(of: missing) { _, nowMissing in
+                // A video whose file went missing cannot stay selected.
+                selection.subtract(nowMissing)
+            }
+            .sheet(item: $batchSheet) { request in
+                BatchTranslationSheet(services: services, request: request, onStarted: onStarted)
+                    .environment(services)
+                    .presentationBackground(Palette.background)
+                    .presentationDragIndicator(.visible)
+                    .presentationCornerRadius(6)
+                    .preferredColorScheme(.dark)
+            }
+    }
+
+    /// Removed videos leave the selection and the batch.
+    private func libraryChanged() {
+        services.batch.libraryDidChange()
+        guard !selection.isEmpty else { return }
+        let existing = Set(services.library.items.map(\.id))
+        if !selection.isSubset(of: existing) { selection.formIntersection(existing) }
     }
 }

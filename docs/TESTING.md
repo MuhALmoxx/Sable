@@ -35,9 +35,11 @@ xcodebuild test ... -only-testing:SableUITests/GuidedSyncUITests  # one journey
 |---|---|
 | `-uiTesting` | before services exist: deletes the library root, the app's UserDefaults domain, the app's Keychain items and files in Documents; disables UIKit animations |
 | `-seedLibrary` | imports `night-roof.mkv` and `night-roof.mp4` (copies) as **"Night Roof (MKV)"** and **"Night Roof (MP4)"**, attaches `night-roof.late.en.srt` to the MP4, then generates durations and thumbnails in the background. Idempotent |
+| `-seedFilesFolder` | (with `-uiTesting`, after the wipe and before the services start) copies fixtures into Documents the way a person drops files into *On My iPhone › Sable*: `Dropped Clip.mkv` (night-roof.mkv), `Dropped Clip.en.srt` (night-roof.late.en.srt) and `Season 1/Episode 02.mp4` (night-roof.mp4), modification dates set an hour back. Nothing is imported: the library has to find them, as **"Dropped Clip"** and **"Episode 02"** |
 | `-mockTranslation` | the translation feature registers its offline mock provider ("Mock (UI tests)", free, preselected, 3 lines per chunk), which returns the reference Arabic from `reference-translations.ar.json` |
 | `-mockTranslationDelay <s>` | seconds the mock waits per chunk, so tests can watch progress and cancel mid-way. `MockTranslationProvider` reads the argument itself and defaults to 0.4 s (`UITestSupport.mockTranslationDelay` reports 0.8 s, but the mock does not use it) |
 | `-mockTranslationPaid` | marks the mock as paid, so the paid-confirmation step (`AX.Translation.confirmPaid`) appears |
+| `-mockTranslationFail <text>` | the mock declines every request that contains `text` (an item-level failure), so one video of a batch can fail while the others go on. Without it, only a line containing `[[mock-fail]]` fails (`MockTranslationProvider.defaultFailureMarker`, used by the hosted unit tests) |
 
 A relaunch **without** `-uiTesting` keeps everything, which is how persistence is tested.
 
@@ -67,6 +69,8 @@ The audio "speech" bursts start exactly at each cue start of `Fixtures/src/sampl
 | `PersistenceUITests` | +0.1 s timing, external SRT selected, play past 12 s, close; terminate + relaunch without `-uiTesting`: position resumes (≥ saved − 3 s within 5 s), the external row is still selected, offset still `+0.100 s` | `10-relaunch-resumed` |
 | `ParsingHelperUITests` | the label parsers used by the journeys (no app launch) | none |
 | `ChatGPTSignInUITests` | Settings › Translation shows the signed-out ChatGPT plan block after `-uiTesting`: the "Sign in with ChatGPT" button (never tapped — no ChatGPT account or network login on CI, and no fake signed-in mode), the disclosure text (Plus or Pro, counts toward ChatGPT usage limits, not OpenAI API access) and the "OpenAI preview" tag; no sign-out/account controls | `11-settings-chatgpt` |
+| `FilesFolderUITests` | with `-seedFilesFolder`: the two videos dropped into Documents are listed (one from a sub-folder), once each, also after pull-to-refresh and a relaunch; the subtitle file next to "Dropped Clip" is offered in the player and drawn; the empty library and Settings › Storage point to *On My iPhone › Sable*; best effort (may skip): the Files app shows the folder. Details in "The Sable folder in Files" | `12-files-folder-library`, `12b-files-folder-subtitle`, `12c-files-folder-settings`, `12d-files-app` |
+| `BatchTranslationUITests` | select both seeded videos in the library, translate them together with the mock, both *Done*, the Arabic track is selectable in the player, a second batch skips both; one confirmation for a paid provider; the library strip while the sheet is closed. Details in "Batch translation" | `13-batch-review`, `13b-batch-done`, `13c-batch-skipped`, `14-batch-confirmation`, `15-batch-strip` |
 
 ChatGPT plan hosted unit tests (`AppTests/`): `ChatGPTKeychainStoreTests` (credential/account
 round trip, sign-out keeps the account, `ext_agent_host_id` created once and persisted; one test
@@ -83,8 +87,63 @@ external → Off → external; English ↔ Arabic translation (shared timing gro
 library changes leave a shown translation alone while a regenerated one is swapped in place; a
 failed switch brings the previous track back with the error.
 
+Batch translation has its own section below ("Batch translation").
+
 CI exports the screenshots to the `logs-and-screens-<sha>` artifact (`screens/NN-name.png`), and the
 job summary lists every test with its result and skip reason.
+
+## The Sable folder in Files
+
+The app's Documents folder is the library's media directory (*On My iPhone › Sable* in the Files
+app). What is verified, and where:
+
+| Where | Runs on | What |
+|---|---|---|
+| `LibraryKitTests/MediaFolderTests`, `SidecarSubtitleTests` | Linux + macOS (SableKit) | every folder rule, on real temporary folders: relative paths in sub-folders; the scan (hidden names, the top-level `Inbox`, symbolic links, other file types and folders deeper than 8 are skipped; files modified in the last seconds are left pending); new files added with title, size and creation date; a renamed or moved file keeps its entry through the unique size + extension pairing, and ambiguous pairings are **not** relinked; a deleted file's entry is dropped when it was never played and has no translations or own subtitles, otherwise kept as missing, and revives when the file is back; a changed size clears duration, thumbnail and extractions; the move of an older library out of `Application Support/Sable/Media` (name collisions, a failed move, an interrupted run continued); an import and a rescan never make two entries; sidecar names (`Ep 01.en.srt`, `Ep 01_English.srt`, never `Movie 2.en.srt` for `Movie.mkv`), each sidecar attached once, an edited one refreshed in place; storage numbers; names with spaces, Arabic, accents and decomposed Unicode. The default configuration (`root/Media`, used by the Linux app) is checked to behave as before |
+| `AppTests/FilesFolderServiceTests` | iPhone simulator (hosted) | `FilesFolderService` through `AppServices` on a temporary root + media folder (never the real Documents folder): rescan adds and announces ("Added 2 videos from the Sable folder."), concurrent rescans, pending files, sidecar attached once and not after removal or relaunch, rename keeps the entry, deleted files pruned or kept as missing, Remove deletes the file, the about file, the move of an older library at start, the folder monitor, opening a video in place (no copy), imports landing in the folder, a file already in the folder not being copied, the `shareddocuments://` URL |
+| `UITests/FilesFolderUITests` | iPhone simulator | with `-seedFilesFolder`: both dropped videos are listed (also the one in `Season 1/`), exactly once, also after pull-to-refresh and after a relaunch without `-uiTesting`; the sidecar subtitle is listed in the player and its lines are drawn; the empty library and Settings › Storage name the folder and offer **Show in Files**; best effort: the Files app shows the folder (see below). Screenshots `12-files-folder-library`, `12b-files-folder-subtitle`, `12c-files-folder-settings`, `12d-files-app` |
+
+Limits, stated plainly:
+
+- **Simulator only.** None of this ran on a physical iPhone. That the folder shows up under *On My
+  iPhone* for a sideloaded build, how the Files app writes a large file while copying (the scan
+  relies on modification dates and on the size check afterwards), tapping a video in Files to open
+  it in place, and moving a real older library on update are unverified on a device.
+- **The Files app check is best effort.** `testFilesAppListsTheSableFolder` taps Sable's own
+  **Show in Files** and looks for the dropped files in the Files app (bundle id
+  `com.apple.DocumentsApp`); failing that, it browses to *On My iPhone*. The Files app is another
+  process whose interface the test does not control, so when it cannot be driven the test is
+  **skipped** with the reason in the CI summary; it never fails the run. A skip means "not
+  verified in that run", not "works".
+- Opening a video in place is tested by calling `AppServices.handleOpenedURL` with a URL inside
+  the media folder (hosted unit test), not by tapping the file in the Files app.
+
+## Batch translation
+
+Verified on the simulator in CI only, always with the offline mock provider. No batch has been
+sent to Claude or ChatGPT, and Apple's on-device translation does not run in the Simulator, so
+these are not verified: real provider errors in a batch (plan limit, sign-in ended, quota), an
+on-device batch (it needs the sheet on screen), iOS suspending the app in the middle of a batch
+and the automatic continue afterwards, and the screen staying awake.
+
+| Tests | Runs on | What they cover |
+|---|---|---|
+| `TranslationKitTests/BatchQueueTests` | Linux + macOS | the batch state as a pure value: every transition, the limit of videos at a time, item-level failures (the others go on), account-level failures (the whole batch pauses, nothing fails), a second service failure in a row pausing instead of failing more videos, cancel / resume / retry failed never touching done or skipped videos, "translate again" consumed once per video, removed videos, a model change stopping a paid batch, a saved batch becoming *interrupted* on load and a paid one asking again, totals, Codable round trips, unknown ids, and 300 random transition sequences against the invariants |
+| `TranslationKitTests/BatchSourceChooserTests` | Linux + macOS | the source-track rule shared with the Translate sheet (English default, else first English, else first translatable), the reasons "No subtitles" / "Only image-based subtitles" / "Already Arabic", existing translations, track labels |
+| `TranslationKitTests/BatchEstimateTests` | Linux + macOS | estimates add up to one (also their cost range); the estimate of "translate again" ignores a checkpoint |
+| `AppTests/BatchTranslationCoordinatorTests` | iPhone simulator (hosted) | `BatchTranslationCoordinator` through the real services and the mock: two videos translated and saved like single translations (`batch.json` written, **Done** forgets it); a failing video does not stop the other and **Retry failed** runs only it; an unreadable track is listed as failed; cancel in the middle, then resume from the checkpoint without redoing the finished video; a second batch skips translated videos, "translate again" replaces them; a batch saved as running is found *interrupted* by a new `AppServices` on the same folder and resumes; a paid batch shows its confirmation again after such a relaunch and sends nothing before it; Claude without a key: one confirmation with a combined estimate, then the whole batch pauses with the Translate sheet's message; the review picks each video's own track; a new selection asks before replacing an unfinished batch; a removed video leaves the batch; `TranslationService` jobs without a player report completed / stopped / failed; the progress and strip wording |
+| `AppTests/BatchTranslationPlayerTests` | iPhone simulator (hosted) | a `PlayerSession` open on a video while a batch translates it: the Arabic track is listed after the library revision changes, the shown track and its document stay as they were, and the new track has the source's cue ids and timestamps |
+| `UITests/BatchTranslationUITests` | iPhone simulator | Select → both seeded videos → **Translate…** → review → **Translate all (2)** with the free mock (no confirmation) → both rows *Done*, "2 of 2 videos" → **Done**; the `tr:ar:` track is selectable in the player and Arabic is drawn; a second batch lists both as *Skipped*. With `-mockTranslationPaid`: one confirmation for both videos ("2 videos …"), **Not now** starts nothing, confirming translates both. With a slow mock: closing the sheet keeps translating, the library strip is shown and reopens the batch, **Done** clears it. Screenshots `13-batch-review`, `13b-batch-done`, `13c-batch-skipped`, `14-batch-confirmation`, `15-batch-strip` |
+
+What the batch journeys expect from the UI: `AX.LibrarySelection.toggle` enters select mode, where
+a tap on `AX.Library.item(title)` toggles the video instead of playing it, and
+`AX.LibrarySelection.count` reads "N selected". `AX.Batch.start` is enabled once every video's
+tracks are listed and its label ends in the number of included videos. Each progress row
+`AX.Batch.item(title)` has its state as accessibility value: `Waiting`, `Reading`, `Translating`,
+`Paused`, `Done`, `Skipped` or `Failed`. `AX.Batch.progressLabel` reads "N of M videos · done /
+total lines". `AX.Batch.done` closes a finished batch and removes the strip (`AX.Batch.strip`).
+The confirmation reuses the Translate sheet's panel (`AX.Translation.confirmPaid`,
+`AX.Translation.cancelConfirm`), with the batch totals in `AX.Batch.estimate`.
 
 ## What the journeys expect from the UI
 
@@ -124,7 +183,9 @@ Hosted unit tests that exercise another component detect a missing implementatio
 (`SubtitleError.notImplemented`, the placeholder probe result, an empty track list) and call
 `XCTSkip`. They were written that way so the suite could run before the components were
 integrated; in the integrated app these skips should no longer trigger, and any that does is listed
-with its reason in the CI summary. UI journeys are never skipped.
+with its reason in the CI summary. UI journeys are never skipped, with one exception: the
+best-effort Files app check (`FilesFolderUITests.testFilesAppListsTheSableFolder`, see "The Sable
+folder in Files").
 
 ## Running a subset on CI
 

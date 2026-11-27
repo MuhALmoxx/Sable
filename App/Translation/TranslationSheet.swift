@@ -6,7 +6,6 @@ import TranslationKit
 struct TranslationSheet: View {
     let session: PlayerSession
     @Environment(\.dismiss) private var dismiss
-    @Environment(\.openURL) private var openURL
     @State private var model: TranslationSheetModel
 
     init(session: PlayerSession) {
@@ -118,97 +117,20 @@ struct TranslationSheet: View {
 
     // MARK: Target
 
+    /// Shared with the batch sheet (TranslationSharedViews.swift).
     private var targetSection: some View {
-        VStack(alignment: .leading, spacing: Spacing.xs) {
-            SectionLabel("Translate to")
-            HStack(spacing: Spacing.xs) {
-                Text("Arabic ·").font(Typo.bodyMedium).foregroundStyle(Palette.textPrimary)
-                Text("\u{200F}العربية").font(Typo.arabic).foregroundStyle(Palette.textPrimary)
-                Spacer(minLength: 0)
-                PixelTag("RTL")
-            }
-            .padding(Spacing.sm)
-            .frame(maxWidth: .infinity, minHeight: Spacing.touch, alignment: .leading)
-            .pixelPanel()
-            .accessibilityElement(children: .ignore)
-            .accessibilityLabel("Target language: Arabic")
-        }
+        TranslationTargetSection()
     }
 
     // MARK: Provider
 
+    /// Shared with the batch sheet (TranslationSharedViews.swift).
     private var providerSection: some View {
-        VStack(alignment: .leading, spacing: Spacing.xs) {
-            SectionLabel("Translated by")
-            ForEach(model.service.providerOptions) { option in
-                VStack(alignment: .leading, spacing: Spacing.xxs) {
-                    TranslationChoiceRow(title: option.descriptor.displayName,
-                                         detail: option.descriptor.summary,
-                                         tags: option.displayTags,
-                                         isSelected: option.id == model.providerID && option.isAvailable,
-                                         isEnabled: !isBusy,
-                                         accessibilityID: AX.Translation.provider(option.id)) {
-                        model.selectProvider(option.id)
-                    }
-                    if option.id == ChatGPTPlan.providerID, let reason = option.unavailableReason {
-                        Text(reason + (reason.hasSuffix("…") || reason.hasSuffix(".") ? "" : "."))
-                            .font(Typo.reading).foregroundStyle(Palette.textTertiary)
-                            .fixedSize(horizontal: false, vertical: true)
-                            .padding(.horizontal, Spacing.xxs)
-                            .accessibilityIdentifier(AX.ChatGPT.unavailableReason)
-                    }
-                    if option.id == ClaudeTranslationProvider.providerID, !option.isAvailable {
-                        Button { model.showingKeyEntry = true } label: {
-                            HStack(spacing: Spacing.xs) {
-                                PixelIcon(.key, size: 16)
-                                Text("Add API key")
-                            }
-                        }
-                        .buttonStyle(PixelButtonStyle(kind: .ghost, compact: true))
-                        .frame(minHeight: Spacing.touch)
-                        .accessibilityLabel("Add Claude API key")
-                        .accessibilityIdentifier(AX.Translation.addAPIKey)
-                    }
-                }
-            }
-            if model.providerID == ClaudeTranslationProvider.providerID, model.providerOption?.isAvailable == true {
-                claudeModelMenu
-            }
-            if model.providerID == ChatGPTPlan.providerID, model.providerOption?.isAvailable == true {
-                ChatGPTModelMenu(models: model.service.chatGPT.models,
-                                 selectedID: model.service.chatGPTModelID,
-                                 selectedName: model.service.chatGPTModelName,
-                                 isEnabled: !isBusy) { model.selectChatGPTModel($0) }
-                ChatGPTUsageIndicator()
-            }
-        }
-        .accessibilityElement(children: .contain)
-        .accessibilityIdentifier(AX.Translation.providerPicker)
-    }
-
-    private var claudeModelMenu: some View {
-        Menu {
-            ForEach(ClaudeModels.options) { option in
-                Button("\(option.displayName) — \(option.priceLabel)") { model.selectClaudeModel(option.id) }
-            }
-        } label: {
-            HStack(spacing: Spacing.xs) {
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("Model").font(Typo.micro).foregroundStyle(Palette.textTertiary)
-                    Text(model.selectedModel.map { "\($0.displayName) · \($0.priceLabel)" } ?? model.service.settings.claudeModelID)
-                        .font(Typo.callout).foregroundStyle(Palette.textPrimary)
-                }
-                Spacer(minLength: 0)
-                PixelIcon(.chevronDown, size: 14, color: Palette.textSecondary)
-            }
-            .padding(.horizontal, Spacing.sm)
-            .frame(maxWidth: .infinity, minHeight: Spacing.touch, alignment: .leading)
-            .pixelPanel()
-            .contentShape(Rectangle())
-        }
-        .disabled(isBusy)
-        .accessibilityLabel("Claude model: \(model.selectedModel?.displayName ?? model.service.settings.claudeModelID)")
-        .accessibilityIdentifier(AX.Translation.claudeModel)
+        TranslationProviderSection(service: model.service, providerID: model.providerID, isBusy: isBusy,
+                                   onSelectProvider: { model.selectProvider($0) },
+                                   onAddKey: { model.showingKeyEntry = true },
+                                   onSelectClaudeModel: { model.selectClaudeModel($0) },
+                                   onSelectChatGPTModel: { model.selectChatGPTModel($0) })
     }
 
     // MARK: Status
@@ -301,101 +223,20 @@ struct TranslationSheet: View {
     }
 
     private func summaryLine(_ estimate: CostEstimate, checkpoint: TranslationProgress?) -> String {
-        let lines = estimate.cueCount == 1 ? "1 line" : "\(estimate.cueCount) lines"
-        let requests = estimate.requestCount == 1 ? "1 request" : "\(estimate.requestCount) requests"
+        let lines = TranslationWording.lines(estimate.cueCount)
+        let requests = TranslationWording.requests(estimate.requestCount)
         if checkpoint != nil { return "\(lines) left · \(requests)." }
         return "\(lines) · \(requests)."
     }
 
     private var privacyNote: some View {
-        Group {
-            switch model.providerID {
-            case ClaudeTranslationProvider.providerID:
-                Text("The subtitle text of this track is sent to Anthropic with your API key and billed to your Anthropic account. Nothing is sent until you confirm.")
-            case ChatGPTPlan.providerID:
-                Text("The subtitle text of this track is sent to OpenAI with your ChatGPT sign-in and counts toward your ChatGPT plan's usage limits. Sable charges nothing. Nothing is sent until you confirm.")
-            case AppleTranslationProvider.providerID:
-                Text("Runs on this iPhone; nothing leaves the device. Keep this sheet open while it works — closing it pauses the job and keeps finished lines.")
-            default:
-                Text("Debug mock: no network, deterministic output.")
-            }
-        }
-        .font(Typo.reading)
-        .foregroundStyle(Palette.textTertiary)
-        .fixedSize(horizontal: false, vertical: true)
+        TranslationPrivacyNote(providerID: model.providerID)
     }
 
-    @ViewBuilder private func confirmationPanel(_ estimate: CostEstimate) -> some View {
-        if model.descriptor.usesSubscriptionAllowance {
-            planConfirmationPanel(estimate)
-        } else {
-            paidConfirmationPanel(estimate)
-        }
-    }
-
-    /// ChatGPT plan: no price, but the person confirms that the job uses their plan's limits.
-    private func planConfirmationPanel(_ estimate: CostEstimate) -> some View {
-        VStack(alignment: .leading, spacing: Spacing.sm) {
-            SectionLabel("Confirm ChatGPT plan usage")
-            Text("\(model.descriptor.displayName) · \(model.service.chatGPTModelName)")
-                .font(Typo.callout).foregroundStyle(Palette.textPrimary)
-            VStack(spacing: Spacing.xxs) {
-                TranslationFactRow(label: "Lines to translate", value: "\(estimate.cueCount)")
-                TranslationFactRow(label: "Requests", value: "\(estimate.requestCount)")
-            }
-            Text("These requests count toward your ChatGPT plan's usage limits (on Plus, the 5-hour limit is shared with other apps). If you have allowed credits for apps in your ChatGPT settings, they may use credits. Sable itself charges nothing, and this is not OpenAI API usage. You can cancel at any time and keep finished lines.")
-                .font(Typo.reading).foregroundStyle(Palette.textSecondary)
-                .fixedSize(horizontal: false, vertical: true)
-                .accessibilityIdentifier(AX.ChatGPT.confirmation)
-            HStack(spacing: Spacing.sm) {
-                Button("Not now") { model.cancelConfirmation() }
-                    .buttonStyle(PixelButtonStyle(kind: .secondary))
-                    .accessibilityIdentifier(AX.Translation.cancelConfirm)
-                Button { model.primaryAction() } label: {
-                    Text("Confirm and translate").frame(maxWidth: .infinity)
-                }
-                .buttonStyle(PixelButtonStyle(kind: .primary))
-                .accessibilityHint("Starts the translation using your ChatGPT plan.")
-                .accessibilityIdentifier(AX.Translation.confirmPaid)
-            }
-        }
-        .padding(Spacing.sm)
-        .pixelPanel(fill: Palette.surface, border: Palette.borderStrong)
-    }
-
-    private func paidConfirmationPanel(_ estimate: CostEstimate) -> some View {
-        VStack(alignment: .leading, spacing: Spacing.sm) {
-            SectionLabel("Confirm paid translation")
-            if model.providerID == ClaudeTranslationProvider.providerID, let option = model.selectedModel {
-                Text("\(option.displayName) · \(option.priceLabel)").font(Typo.callout).foregroundStyle(Palette.textPrimary)
-            } else {
-                Text(model.descriptor.displayName).font(Typo.callout).foregroundStyle(Palette.textPrimary)
-            }
-            VStack(spacing: Spacing.xxs) {
-                TranslationFactRow(label: "Lines to translate", value: "\(estimate.cueCount)")
-                TranslationFactRow(label: "Requests", value: "\(estimate.requestCount)")
-                TranslationFactRow(label: "Estimated tokens",
-                                   value: "≈ \(TranslationSheetModel.tokens(estimate.estimatedInputTokens)) in · \(TranslationSheetModel.tokens(estimate.estimatedOutputTokens)) out")
-                if let cost = model.costRangeLabel(estimate) {
-                    TranslationFactRow(label: "Approximate cost", value: cost)
-                }
-            }
-            Text("Billed by Anthropic to your account; the range allows for the model's reasoning tokens and occasional repair requests. You can cancel at any time and keep finished lines.")
-                .font(Typo.reading).foregroundStyle(Palette.textSecondary)
-                .fixedSize(horizontal: false, vertical: true)
-            HStack(spacing: Spacing.sm) {
-                Button("Not now") { model.cancelConfirmation() }
-                    .buttonStyle(PixelButtonStyle(kind: .secondary))
-                    .accessibilityIdentifier(AX.Translation.cancelConfirm)
-                Button { model.primaryAction() } label: {
-                    Text("Confirm and translate").frame(maxWidth: .infinity)
-                }
-                .buttonStyle(PixelButtonStyle(kind: .primary))
-                .accessibilityIdentifier(AX.Translation.confirmPaid)
-            }
-        }
-        .padding(Spacing.sm)
-        .pixelPanel(fill: Palette.surface, border: Palette.borderStrong)
+    private func confirmationPanel(_ estimate: CostEstimate) -> some View {
+        TranslationConfirmationPanel(service: model.service, providerID: model.providerID, estimate: estimate,
+                                     onCancel: { model.cancelConfirmation() },
+                                     onConfirm: { model.primaryAction() })
     }
 
     private var runningView: some View {
@@ -448,52 +289,15 @@ struct TranslationSheet: View {
         }
     }
 
-    /// ChatGPT plan usage limit: Manage usage first (no guessed reset time), Resume later.
     private func planLimitBanner(_ message: String) -> some View {
-        TranslationBanner(glyph: .warning, message: message, tint: Palette.textSecondary, accessibilityID: AX.Translation.error) {
-            ViewThatFits(in: .horizontal) {
-                HStack(spacing: Spacing.sm) { planLimitActions }
-                VStack(alignment: .leading, spacing: Spacing.xs) { planLimitActions }
-            }
-        }
-        .accessibilityElement(children: .contain)
-        .accessibilityIdentifier(AX.ChatGPT.limitReached)
-    }
-
-    @ViewBuilder private var planLimitActions: some View {
-        Button { openURL(ChatGPTPlan.manageUsageURL) } label: {
-            Label { Text("Manage usage") } icon: { PixelIcon(.export, size: 16) }
-        }
-        .buttonStyle(PixelButtonStyle(kind: .primary, compact: true))
-        .frame(minHeight: Spacing.touch)
-        .accessibilityHint("Opens your ChatGPT usage settings in the browser.")
-        .accessibilityIdentifier(AX.ChatGPT.manageUsage)
-        Button { model.primaryAction() } label: {
-            Label { Text("Resume") } icon: { PixelIcon(.play, size: 16) }
-        }
-        .buttonStyle(PixelButtonStyle(kind: .secondary, compact: true))
-        .frame(minHeight: Spacing.touch)
-        .accessibilityHint("Continues from the saved lines.")
-        .accessibilityIdentifier(AX.Translation.resume)
+        TranslationPlanLimitBanner(message: message, onResume: { model.primaryAction() })
     }
 
     private func failureBanner(_ message: String) -> some View {
-        TranslationBanner(glyph: .warning, message: message, accessibilityID: AX.Translation.error) {
-            HStack(spacing: Spacing.sm) {
-                Button { model.primaryAction() } label: {
-                    Label { Text("Retry") } icon: { PixelIcon(.reset, size: 16) }
-                }
-                .buttonStyle(PixelButtonStyle(kind: .primary, compact: true))
-                .frame(minHeight: Spacing.touch)
-                .accessibilityIdentifier(AX.Translation.retry)
-                if model.job?.needsSettings == true, model.providerID == ClaudeTranslationProvider.providerID {
-                    Button("API key") { model.showingKeyEntry = true }
-                        .buttonStyle(PixelButtonStyle(kind: .secondary, compact: true))
-                        .frame(minHeight: Spacing.touch)
-                        .accessibilityIdentifier(AX.Translation.addAPIKey)
-                }
-            }
-        }
+        TranslationFailureBanner(message: message,
+                                 offersAPIKey: model.job?.needsSettings == true && model.providerID == ClaudeTranslationProvider.providerID,
+                                 onRetry: { model.primaryAction() },
+                                 onAPIKey: { model.showingKeyEntry = true })
     }
 
     private func doneView(trackID: String?) -> some View {

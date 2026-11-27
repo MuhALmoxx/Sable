@@ -95,6 +95,11 @@ final class ImportCoordinator {
         repairAttempts.removeAll()
     }
 
+    /// Lets one video's duration and thumbnail be rebuilt (its file in the Sable folder changed).
+    func forgetRepairAttempt(for itemID: UUID) {
+        repairAttempts.remove(itemID)
+    }
+
     // MARK: Pipeline
 
     private func run(jobID: UUID, url: URL, services: AppServices) async {
@@ -106,33 +111,50 @@ final class ImportCoordinator {
         }
         setPhase(jobID, .importing)
 
-        let copy = !ImportPaths.isPrivateCopy(url)
         let scoped = url.startAccessingSecurityScopedResource()
         defer { if scoped { url.stopAccessingSecurityScopedResource() } }
 
-        if copy, let message = Self.spaceProblem(copying: url, into: services.library.root) {
-            setPhase(jobID, .failed(message))
-            return
-        }
-
+        // The media directory is the Sable folder in Files (the app's Documents folder).
         let mediaDirectory = services.library.mediaDirectory
-        let transferred: LibraryStore.TransferredFile
-        do {
-            transferred = try await Task.detached(priority: .userInitiated) {
-                try LibraryStore.transferFile(from: url, toDirectory: mediaDirectory, copy: copy)
-            }.value
-        } catch {
-            ImportPaths.discardInboxCopy(url)
-            setPhase(jobID, .failed(Self.message(for: error)))
-            return
-        }
-
         let item: MediaItem
-        do {
-            item = try services.library.registerImportedVideo(transferred, originalFileName: name)
-        } catch {
-            setPhase(jobID, .failed(Self.message(for: error)))
+        if let relativePath = ImportPaths.relativePath(of: url, inMediaDirectory: mediaDirectory) {
+            // The file already sits in the Sable folder: it is used where it is, never copied.
+            do {
+                item = try services.library.registerExistingVideo(relativePath: relativePath)
+            } catch {
+                setPhase(jobID, .failed(Self.message(for: error)))
+                return
+            }
+        } else if let existing = Self.entryDuplicated(by: url, in: services.library) {
+            // Picked from the Sable folder itself: the picker hands over a copy of a video the
+            // library already has. Drop the copy instead of filling the folder with "name (2)".
+            ImportPaths.discardInboxCopy(url)
+            if let index = jobs.firstIndex(where: { $0.id == jobID }) { jobs[index].itemID = existing.id }
+            services.banner = "“\(existing.title)” is already in your library."
+            finish(jobID)
             return
+        } else {
+            let copy = !ImportPaths.isPrivateCopy(url)
+            if copy, let message = Self.spaceProblem(copying: url, into: services.library.root) {
+                setPhase(jobID, .failed(message))
+                return
+            }
+            let transferred: LibraryStore.TransferredFile
+            do {
+                transferred = try await Task.detached(priority: .userInitiated) {
+                    try LibraryStore.transferFile(from: url, toDirectory: mediaDirectory, copy: copy)
+                }.value
+            } catch {
+                ImportPaths.discardInboxCopy(url)
+                setPhase(jobID, .failed(Self.message(for: error)))
+                return
+            }
+            do {
+                item = try services.library.registerImportedVideo(transferred, originalFileName: name)
+            } catch {
+                setPhase(jobID, .failed(Self.message(for: error)))
+                return
+            }
         }
         repairAttempts.insert(item.id)
         if let index = jobs.firstIndex(where: { $0.id == jobID }) { jobs[index].itemID = item.id }
@@ -162,11 +184,16 @@ final class ImportCoordinator {
         if let warning {
             setPhase(jobID, .warning(warning))
         } else {
-            setPhase(jobID, .done)
-            Task {
-                try? await Task.sleep(for: .seconds(1.5))
-                self.dismiss(jobID)
-            }
+            finish(jobID)
+        }
+    }
+
+    /// Marks the job done and takes its row away a moment later.
+    private func finish(_ jobID: UUID) {
+        setPhase(jobID, .done)
+        Task {
+            try? await Task.sleep(for: .seconds(1.5))
+            self.dismiss(jobID)
         }
     }
 
@@ -223,6 +250,18 @@ final class ImportCoordinator {
             return LibraryError.outOfSpace.errorDescription ?? "Not enough free space."
         }
         return "The file could not be imported: \(error.localizedDescription)"
+    }
+
+    /// The library entry a private copy duplicates: a video with the same file name and byte
+    /// size that is in the Sable folder right now.
+    private static func entryDuplicated(by url: URL, in library: LibraryStore) -> MediaItem? {
+        guard ImportPaths.isPrivateCopy(url),
+              let size = (try? url.resourceValues(forKeys: [.fileSizeKey]))?.fileSize, size > 0 else { return nil }
+        let name = url.lastPathComponent
+        return library.items.first { item in
+            item.fileSize == Int64(size) && (item.fileName as NSString).lastPathComponent == name
+                && !library.isMediaMissing(item)
+        }
     }
 
     /// A readable message when copying `url` would not fit on the device.

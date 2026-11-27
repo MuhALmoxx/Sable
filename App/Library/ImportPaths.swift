@@ -8,7 +8,9 @@ import LibraryKit
 enum ImportPaths {
     /// True for the private copies iOS hands the app: the document picker's `asCopy` copies
     /// (tmp/…-Inbox) and "Open in Sable" copies (Documents/Inbox). Those are moved into the
-    /// library; anything else (e.g. a file in the person's own folders) is copied.
+    /// library's folder (Documents, "On My iPhone › Sable" in Files); anything else (e.g. a file
+    /// in the person's own folders) is copied there. See `relativePath(of:inMediaDirectory:)` for
+    /// files that are already in that folder.
     static func isPrivateCopy(_ url: URL) -> Bool {
         let path = canonicalPath(url)
         let home = canonicalPath(URL(fileURLWithPath: NSHomeDirectory(), isDirectory: true))
@@ -21,6 +23,19 @@ enum ImportPaths {
     static func discardInboxCopy(_ url: URL) {
         guard isPrivateCopy(url) else { return }
         try? FileManager.default.removeItem(at: url)
+    }
+
+    /// The file's path inside the media directory ("Ep 01.mkv", "Show/Ep 01.mkv") when `url`
+    /// already lies in it: the Sable folder in Files is where the library keeps its videos, so
+    /// such a file is used in place and never copied. nil for files anywhere else, and for the
+    /// system Inbox inside the folder (those are private copies, which are moved).
+    static func relativePath(of url: URL, inMediaDirectory directory: URL) -> String? {
+        guard url.isFileURL,
+              let relative = LibraryFileNaming.relativePath(ofPath: canonicalPath(url),
+                                                            insideDirectoryPath: canonicalPath(directory))
+        else { return nil }
+        if relative == "Inbox" || relative.hasPrefix("Inbox/") { return nil }
+        return relative
     }
 
     private static func canonicalPath(_ url: URL) -> String {
