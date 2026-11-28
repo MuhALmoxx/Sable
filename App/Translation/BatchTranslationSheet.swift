@@ -47,6 +47,9 @@ struct BatchTranslationSheet: View {
         .sheet(isPresented: Bindable(model).showingKeyEntry) {
             ClaudeKeySheet(service: model.service, onSaved: { model.keySaved() })
         }
+        // A container, like TrackSheet: without this the sheet's identifier replaces the
+        // identifiers of its direct children (the bottom bar's buttons, the progress label).
+        .accessibilityElement(children: .contain)
         .accessibilityIdentifier(AX.Batch.sheet)
     }
 

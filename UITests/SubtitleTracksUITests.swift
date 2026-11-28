@@ -161,19 +161,33 @@ final class SubtitleTracksUITests: SableUITestCase {
                                  file: StaticString = #filePath, line: UInt = #line) -> String {
         var last = "nothing"
         var stale: String?
-        let shown = waitUntil(description, timeout: timeout) {
-            guard let reading = self.overlayReading() else { return false }
-            last = reading.description
-            let fromNewTrack = reading.track?.hasPrefix(newTrack) == true
-            if let oldTrack, reading.track?.hasPrefix(oldTrack) == true {
-                stale = last
-                return true
+        func poll(_ limit: TimeInterval) -> Bool {
+            waitUntil(description, timeout: limit) {
+                guard let reading = self.overlayReading() else { return false }
+                last = reading.description
+                let fromNewTrack = reading.track?.hasPrefix(newTrack) == true
+                if let oldTrack, reading.track?.hasPrefix(oldTrack) == true {
+                    stale = last
+                    return true
+                }
+                if !fromNewTrack, let isOldText, isOldText(reading.text) {
+                    stale = last
+                    return true
+                }
+                return fromNewTrack && matches(reading.text)
             }
-            if !fromNewTrack, let isOldText, isOldText(reading.text) {
-                stale = last
-                return true
-            }
-            return fromNewTrack && matches(reading.text)
+        }
+        // Where the clip was when the check began (nil when the clock cannot be read).
+        let startedAt = currentPlaybackTime()
+        var shown = poll(timeout)
+        if !shown, stale == nil, (startedAt ?? .infinity) > 6 {
+            // Slow runner: the sheet round trip outlasted this track's lines in the 40 s clip (a
+            // switch seen landing at 0:38 on CI). The switch itself happened during playback;
+            // rewinding afterwards only brings dialogue back into view, and text of the previous
+            // track still fails the check. A switch that landed early (first 6 s) gets no second
+            // chance: there the new track's lines were still ahead.
+            restartPlaybackFromBeginning()
+            shown = poll(max(timeout, 20))
         }
         if let stale {
             XCTFail("The previous track is still on screen after switching to \(newTrack): \(stale)", file: file, line: line)
