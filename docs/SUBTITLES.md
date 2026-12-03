@@ -151,18 +151,20 @@ Sable aims for readable, correctly timed dialogue, not typesetting. What is kept
 
 ## Image-based subtitles (PGS / VobSub / DVB)
 
-These tracks are pictures of text, not text. Sable cannot read them without OCR, which is
-**not implemented**. As a result they:
+These tracks are pictures of text, not text. They:
 
 - are listed with the `IMAGE` tag and an explanation;
 - are rendered **natively by the VLC engine**; Sable's overlay is not used for them. Matroska
   files always play with VLC. Mapping Sable's track to VLC's track assumes VLC lists them in
   Matroska track-number order, which has not been verified on a device;
-- are **never offered for translation or guided sync**, and the timing panel shows an explanation
-  instead of its controls, so they cannot be re-timed. Their style cannot be changed either.
+- can be **translated** when they are PGS or VobSub tracks of an MKV/WebM file: the Translate
+  sheet reads their text on the iPhone first (TRANSLATION.md › Image-based subtitles). DVB and
+  other image formats cannot be read;
+- are **never offered for guided sync**, and the timing panel shows an explanation instead of its
+  controls, so they cannot be re-timed. Their style cannot be changed either.
 
-To translate or fine-tune such a film, import a text version of the subtitles (SRT/ASS/VTT) as an
-external file.
+To fine-tune such a film, or to translate one whose image subtitles cannot be read, import a text
+version of the subtitles (SRT/ASS/VTT) as an external file.
 
 ## Export
 

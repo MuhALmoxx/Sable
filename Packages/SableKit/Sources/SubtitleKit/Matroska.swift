@@ -444,6 +444,47 @@ public final class MatroskaReader {
 
         var frames: [Int: [MatroskaRawFrame]] = [:]
         for number in targets.keys { frames[number] = [] }
+        try scanFrames(targets: targets, progress: progress, isCancelled: isCancelled) { track, frame in
+            frames[track, default: []].append(frame)
+        }
+
+        var documents: [Int: SubtitleDocument] = [:]
+        for (number, track) in targets {
+            let encodings = encodingsByTrack[number] ?? []
+            var decoded: [MatroskaRawFrame] = []
+            var usable = true
+            for var frame in frames[number] ?? [] where usable {
+                if encodings.isEmpty {
+                    decoded.append(frame)
+                    continue
+                }
+                do {
+                    frame.data = try Self.decodeContent(frame.data, encodings: encodings, scopeBit: 1)
+                    decoded.append(frame)
+                } catch MatroskaDecodeError.invalidCompressedData {
+                    continue // skip this frame only
+                } catch {
+                    usable = false // encrypted or unsupported compression: nothing readable
+                }
+            }
+            documents[number] = MatroskaSubtitleDecoder.document(for: track, frames: usable ? decoded : [])
+        }
+        progress?(1)
+        return documents
+    }
+
+    /// The ContentEncodings of a track (empty when it has none). Available after `readTracks()`.
+    func contentEncodings(forTrack number: Int) -> [MatroskaContentEncoding] {
+        encodingsByTrack[number] ?? []
+    }
+
+    /// Scans all Clusters once and hands every frame of the `targets` tracks to `emit` in file
+    /// order (laces split, ContentEncodings NOT yet undone). Only the targets' payloads are
+    /// read; every other block is skipped with a seek. `progress` receives 0...1 (by file
+    /// offset, without the final 1). Throws `SubtitleError.cancelled` when `isCancelled()`
+    /// returns true, and whatever `emit` throws.
+    func scanFrames(targets: [Int: MatroskaTrackInfo], progress: ((Double) -> Void)?, isCancelled: () -> Bool,
+                    emit: (Int, MatroskaRawFrame) throws -> Void) throws {
         var sequence = 0
         let fileSize = Double(max(io.fileSize, 1))
         var lastReported = -1.0
@@ -477,8 +518,8 @@ public final class MatroskaReader {
                 continue
             }
             if e.id == MKVID.cluster {
-                p = try scanCluster(e, targets: targets, frames: &frames, sequence: &sequence,
-                                    elementCounter: &elementCounter, isCancelled: isCancelled)
+                p = try scanCluster(e, targets: targets, sequence: &sequence,
+                                    elementCounter: &elementCounter, isCancelled: isCancelled, emit: emit)
             } else if MKVID.segmentLevel.contains(e.id) || e.id == MKVID.void || e.id == MKVID.crc32 {
                 p = e.size == nil ? skipUnknownSized(e) : e.end(clampedTo: segmentEnd)
             } else {
@@ -489,37 +530,13 @@ public final class MatroskaReader {
             }
         }
         if isCancelled() { throw SubtitleError.cancelled }
-
-        var documents: [Int: SubtitleDocument] = [:]
-        for (number, track) in targets {
-            let encodings = encodingsByTrack[number] ?? []
-            var decoded: [MatroskaRawFrame] = []
-            var usable = true
-            for var frame in frames[number] ?? [] where usable {
-                if encodings.isEmpty {
-                    decoded.append(frame)
-                    continue
-                }
-                do {
-                    frame.data = try Self.decodeContent(frame.data, encodings: encodings, scopeBit: 1)
-                    decoded.append(frame)
-                } catch MatroskaDecodeError.invalidCompressedData {
-                    continue // skip this frame only
-                } catch {
-                    usable = false // encrypted or unsupported compression: nothing readable
-                }
-            }
-            documents[number] = MatroskaSubtitleDecoder.document(for: track, frames: usable ? decoded : [])
-        }
-        progress?(1)
-        return documents
     }
 
     /// Walks one Cluster. Returns the offset after it (for an unknown-size Cluster: the offset
     /// of the element that ended it).
     private func scanCluster(_ cluster: EBMLElementHeader, targets: [Int: MatroskaTrackInfo],
-                             frames: inout [Int: [MatroskaRawFrame]], sequence: inout Int,
-                             elementCounter: inout Int, isCancelled: () -> Bool) throws -> UInt64 {
+                             sequence: inout Int, elementCounter: inout Int, isCancelled: () -> Bool,
+                             emit: (Int, MatroskaRawFrame) throws -> Void) throws -> UInt64 {
         let known = cluster.size != nil
         let end = cluster.end(clampedTo: segmentEnd)
         var clusterTimestamp: Int64 = 0
@@ -537,11 +554,11 @@ public final class MatroskaReader {
                 clusterTimestamp = Int64(clamping: uint(child) ?? 0)
             case MKVID.simpleBlock:
                 if let block = readBlock(child, targets: targets) {
-                    append(block, clusterTimestamp: clusterTimestamp, duration: nil, addition: nil,
-                           frames: &frames, sequence: &sequence)
+                    try append(block, clusterTimestamp: clusterTimestamp, duration: nil, addition: nil,
+                               sequence: &sequence, emit: emit)
                 }
             case MKVID.blockGroup:
-                readBlockGroup(child, clusterTimestamp: clusterTimestamp, targets: targets, frames: &frames, sequence: &sequence)
+                try readBlockGroup(child, clusterTimestamp: clusterTimestamp, targets: targets, sequence: &sequence, emit: emit)
             default:
                 break
             }
@@ -573,7 +590,7 @@ public final class MatroskaReader {
     }
 
     private func readBlockGroup(_ group: EBMLElementHeader, clusterTimestamp: Int64, targets: [Int: MatroskaTrackInfo],
-                                frames: inout [Int: [MatroskaRawFrame]], sequence: inout Int) {
+                                sequence: inout Int, emit: (Int, MatroskaRawFrame) throws -> Void) throws {
         let end = group.end(clampedTo: segmentEnd)
         var block: BlockPayload?
         var duration: UInt64?
@@ -600,19 +617,19 @@ public final class MatroskaReader {
             p = c.end(clampedTo: end)
         }
         if let block {
-            append(block, clusterTimestamp: clusterTimestamp, duration: duration, addition: addition,
-                   frames: &frames, sequence: &sequence)
+            try append(block, clusterTimestamp: clusterTimestamp, duration: duration, addition: addition,
+                       sequence: &sequence, emit: emit)
         }
     }
 
     private func append(_ block: BlockPayload, clusterTimestamp: Int64, duration: UInt64?, addition: [UInt8]?,
-                        frames: inout [Int: [MatroskaRawFrame]], sequence: inout Int) {
+                        sequence: inout Int, emit: (Int, MatroskaRawFrame) throws -> Void) throws {
         let ticks = clusterTimestamp + Int64(block.relativeTimestamp)
         let start = max(0, seconds(ticks: ticks))
         let length = duration.flatMap { $0 > 0 ? seconds(ticks: Int64(clamping: $0)) : nil }
         for data in block.frames {
-            frames[block.track, default: []].append(MatroskaRawFrame(start: start, duration: length, data: data,
-                                                                      addition: addition, sequence: sequence))
+            try emit(block.track, MatroskaRawFrame(start: start, duration: length, data: data,
+                                                   addition: addition, sequence: sequence))
             sequence += 1
         }
     }

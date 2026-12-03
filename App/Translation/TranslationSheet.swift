@@ -1,4 +1,5 @@
 import SwiftUI
+import UIKit
 import SubtitleKit
 import TranslationKit
 
@@ -7,6 +8,8 @@ struct TranslationSheet: View {
     let session: PlayerSession
     @Environment(\.dismiss) private var dismiss
     @State private var model: TranslationSheetModel
+    /// This sheet asked for the screen to stay awake (while an image track is read).
+    @State private var holdsScreenAwake = false
 
     init(session: PlayerSession) {
         self.session = session
@@ -34,7 +37,26 @@ struct TranslationSheet: View {
         }
         .modifier(AppleTranslationHost(broker: model.service.appleBroker))
         .task { await model.onAppear() }
-        .onDisappear { model.service.pauseOnDeviceJobs() }
+        .onDisappear {
+            model.service.pauseOnDeviceJobs()
+            // Reading an image track stops with the sheet; it continues from there next time.
+            model.sheetClosed()
+            releaseScreenAwake()
+        }
+        .task(id: model.stage == .readingImages) {
+            // Reading an image track takes minutes, and a locked iPhone suspends it: the screen
+            // stays awake meanwhile. The player sets the same flag for playback (off when the
+            // video is paused), so it is re-asserted while the reading runs.
+            guard model.stage == .readingImages else {
+                releaseScreenAwake()
+                return
+            }
+            holdsScreenAwake = true
+            while !Task.isCancelled {
+                if !UIApplication.shared.isIdleTimerDisabled { UIApplication.shared.isIdleTimerDisabled = true }
+                try? await Task.sleep(nanoseconds: 3_000_000_000)
+            }
+        }
         .onChange(of: model.job?.phase) { _, _ in
             Task { await model.refreshPreparation() }
         }
@@ -50,6 +72,13 @@ struct TranslationSheet: View {
             ClaudeKeySheet(service: model.service, onSaved: { model.keySaved() })
         }
         .accessibilityIdentifier(AX.Translation.sheet)
+    }
+
+    /// Hands the screen-awake flag back to what the player and a running batch want.
+    private func releaseScreenAwake() {
+        guard holdsScreenAwake else { return }
+        holdsScreenAwake = false
+        UIApplication.shared.isIdleTimerDisabled = session.isPlaying || session.services.batch.isRunning
     }
 
     // MARK: Source
@@ -97,6 +126,9 @@ struct TranslationSheet: View {
 
     private func trackDetail(_ track: SubtitleTrackDescriptor) -> String? {
         if model.existingTranslation(for: track.id) != nil { return "Arabic translation available" }
+        if track.kind == .image {
+            return "\(SubtitleRepository.imageCodecLabel(track)) pictures: the text is read on this iPhone first"
+        }
         return nil
     }
 
@@ -143,8 +175,13 @@ struct TranslationSheet: View {
             TranslationBanner(glyph: .info, message: reason, tint: Palette.textTertiary) { EmptyView() }
         case .loadingSource:
             loadingSourceView
+        case .readingImages:
+            ImageSubtitleReadingView(progress: model.readingProgress, onCancel: { model.cancelReading() })
+        case .readingStopped:
+            ImageSubtitleStoppedView(progress: model.readingProgress, onContinue: { model.reload() })
         case let .sourceFailed(message):
-            TranslationBanner(glyph: .warning, message: "Couldn't read this subtitle track. \(message)",
+            // An image track's own message says what went wrong ("No text could be read…").
+            TranslationBanner(glyph: .warning, message: model.isImageSource ? message : "Couldn't read this subtitle track. \(message)",
                               accessibilityID: AX.Translation.error) {
                 Button("Try again") { model.reload() }
                     .buttonStyle(PixelButtonStyle(kind: .secondary, compact: true))
@@ -217,6 +254,9 @@ struct TranslationSheet: View {
                 .buttonStyle(PixelButtonStyle(kind: .primary))
                 .disabled(preparation == nil)
                 .accessibilityIdentifier(AX.Translation.start)
+            }
+            if model.isImageSource {
+                ImageSubtitleNote()
             }
             privacyNote
         }
@@ -309,6 +349,9 @@ struct TranslationSheet: View {
             }
             if !model.previewLines.isEmpty {
                 ArabicPreview(lines: model.previewLines)
+            }
+            if model.isImageSource {
+                ImageSubtitleNote()
             }
             if let progress = model.job?.progress, let spent = model.spentLabel(progress.usage) {
                 Text("Used \(spent.replacingOccurrences(of: " so far", with: ""))").font(Typo.callout).foregroundStyle(Palette.textSecondary)

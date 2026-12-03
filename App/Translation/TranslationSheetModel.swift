@@ -15,12 +15,18 @@ final class TranslationSheetModel {
         case loading
         case loaded
         case failed(String)
+        /// Reading an image track was stopped (Cancel); what was read is kept.
+        case stopped
     }
 
     enum Stage: Equatable {
         case noTracks
         case notTranslatable(String)
         case loadingSource
+        /// The text of an image track is being read from its pictures (`readingProgress`).
+        case readingImages
+        /// Reading an image track was stopped; "Continue reading" goes on from what was read.
+        case readingStopped
         case sourceFailed(String)
         /// Ready to start, resume or use the cache.
         case ready
@@ -37,6 +43,8 @@ final class TranslationSheetModel {
     private(set) var providerID: String
     private(set) var sourceDocument: SubtitleDocument? = nil
     private(set) var sourceState: SourceState = .idle
+    /// How far the reading of the selected image track is (nil for text tracks).
+    private(set) var readingProgress: SubtitleOCRProgress? = nil
     private(set) var preparation: TranslationPreparation? = nil
     var confirming = false
     var showingKeyEntry = false
@@ -73,26 +81,36 @@ final class TranslationSheetModel {
         BatchSourceChooser.existingTranslation(of: sourceID, in: session.subtitleTracks, target: TranslationService.target.code)
     }
 
-    /// nil when translatable, otherwise the reason shown on the row.
+    /// nil when translatable, otherwise the reason shown on the row. Image tracks whose text
+    /// can be read on the device (PGS / VobSub in MKV) are translatable.
     nonisolated static func unavailableReason(_ track: SubtitleTrackDescriptor) -> String? {
-        guard let reason = BatchSourceChooser.unavailable(track, target: TargetLanguages.arabic.code) else { return nil }
+        guard let reason = BatchSourceChooser.unavailable(track, target: TargetLanguages.arabic.code,
+                                                          readableImage: { SubtitleRepository.canReadImageTrack($0) }) else { return nil }
         switch reason {
-        case .imageOnly: return "Image-based (PGS/VobSub) — needs OCR, not supported"
+        case .imageOnly: return SubtitleRepository.imageTrackUnreadableReason(track) ?? "Image-based subtitles can't be read from this file"
         case .alreadyTarget: return "Already Arabic"
         case .noSubtitles: return nil
         }
     }
 
-    /// The track shown in the player (or the source of the shown translation) when it can be
-    /// translated; otherwise the rule batch translation uses too (`BatchSourceChooser`).
+    /// The text track shown in the player (or the source of the shown translation) when it can
+    /// be translated; otherwise the rule batch translation uses too (`BatchSourceChooser`): a text
+    /// track when the video has one, else an image track whose text can be read.
     private func defaultTrackID() -> String? {
         let target = TranslationService.target.code
-        let candidates = BatchSourceChooser.candidates(in: session.subtitleTracks, target: target)
+        let readable: BatchSourceChooser.ImageTrackCheck = { SubtitleRepository.canReadImageTrack($0) }
+        let candidates = BatchSourceChooser.candidates(in: session.subtitleTracks, target: target, readableImage: readable)
         let active = session.activeSubtitle?.descriptor
-        if let active, !Self.isTranslation(active), candidates.contains(where: { $0.id == active.id }) { return active.id }
+        if let active, !Self.isTranslation(active), active.kind == .text, candidates.contains(where: { $0.id == active.id }) { return active.id }
         if let active, case let .translated(source, _, _) = active.origin, candidates.contains(where: { $0.id == source }) { return source }
-        return BatchSourceChooser.defaultSource(in: session.subtitleTracks, target: target)?.id
+        let fallback = BatchSourceChooser.defaultSource(in: session.subtitleTracks, target: target, readableImage: readable)
+        // Only image tracks can be translated: the one on screen, when it is one of them.
+        if let active, active.kind == .image, fallback?.kind == .image, candidates.contains(where: { $0.id == active.id }) { return active.id }
+        return fallback?.id
     }
+
+    /// The selected source is an image track (its text is read from pictures first).
+    var isImageSource: Bool { selectedTrack?.kind == .image }
 
     // MARK: Job
 
@@ -120,7 +138,8 @@ final class TranslationSheetModel {
         }
         if !wantsNewTranslation, let existing = existingTranslation(for: track.id) { return .done(trackID: existing.id) }
         switch sourceState {
-        case .idle, .loading: return .loadingSource
+        case .idle, .loading: return track.kind == .image ? .readingImages : .loadingSource
+        case .stopped: return .readingStopped
         case let .failed(message): return .sourceFailed(message)
         case .loaded: return .ready
         }
@@ -167,6 +186,9 @@ final class TranslationSheetModel {
         guard id != selectedTrackID else { return }
         selectedTrackID = id
         sourceDocument = nil
+        // The new source is not loaded yet (the sheet shows that until it is).
+        sourceState = .idle
+        readingProgress = nil
         preparation = nil
         confirming = false
         wantsNewTranslation = false
@@ -235,6 +257,11 @@ final class TranslationSheetModel {
             return
         }
         if let existing = existingTranslation(for: track.id) { await loadExistingPreview(existing.id) }
+        if track.kind == .image {
+            guard !Task.isCancelled, track.id == selectedTrackID else { return }
+            await loadImageSource(track)
+            return
+        }
         sourceState = .loading
         do {
             let document = try await session.document(for: track.id)
@@ -246,6 +273,65 @@ final class TranslationSheetModel {
             guard !Task.isCancelled, track.id == selectedTrackID else { return }
             sourceState = .failed(error.localizedDescription)
         }
+    }
+
+    /// The source of an image track: its text is read from the pictures on the device (once;
+    /// the result is cached, and what a stopped reading has read is kept).
+    private func loadImageSource(_ track: SubtitleTrackDescriptor) async {
+        let repository = session.services.subtitles
+        let item = session.item
+        if !wantsNewTranslation, existingTranslation(for: track.id) != nil {
+            // The translation exists: its source text is only what an earlier reading cached.
+            // Looking at a finished translation never starts a reading.
+            let cached = await repository.cachedEmbeddedDocument(for: track, item: item)
+            guard !Task.isCancelled, track.id == selectedTrackID else { return }
+            if let cached {
+                sourceDocument = cached
+                sourceState = .loaded
+                await refreshPreparation()
+            } else {
+                sourceState = .idle
+            }
+            return
+        }
+        if readingProgress == nil { readingProgress = .zero }
+        sourceState = .loading
+        do {
+            let document = try await repository.imageDocument(for: track, item: item) { [weak self] progress in
+                guard let self, self.selectedTrackID == track.id, self.sourceState == .loading else { return }
+                // A reading that continues runs through what it already read first: keep the
+                // earlier numbers on screen until it has caught up.
+                if let shown = self.readingProgress, progress.lines < shown.lines { return }
+                self.readingProgress = progress
+            }
+            guard !Task.isCancelled, track.id == selectedTrackID else { return }
+            sourceDocument = document
+            sourceState = .loaded
+            await refreshPreparation()
+        } catch {
+            // Stopped by Cancel, by another selection or by the sheet closing: those set the state.
+            guard !Task.isCancelled, track.id == selectedTrackID else { return }
+            if error is CancellationError || (error as? SubtitleError) == .cancelled {
+                sourceState = .stopped
+            } else {
+                sourceState = .failed(readableMessage(for: error))
+            }
+        }
+    }
+
+    /// "Cancel" while an image track is read: stops the reading; what was read is kept.
+    func cancelReading() {
+        guard stage == .readingImages else { return }
+        loadTask?.cancel()
+        sourceState = .stopped
+    }
+
+    /// The sheet closed: a reading in progress stops (it continues from what it read when the
+    /// sheet is opened again). Loading a text track is quick and is left alone.
+    func sheetClosed() {
+        guard isImageSource, sourceState == .loading else { return }
+        loadTask?.cancel()
+        sourceState = .stopped
     }
 
     private func loadExistingPreview(_ trackID: String) async {
@@ -309,6 +395,8 @@ final class TranslationSheetModel {
         wantsNewTranslation = true
         service.clearJob(key)
         exportedURL = nil
+        // An image track whose text is not cached any more is read again first.
+        if sourceDocument == nil, sourceState != .loading { reload() }
         Task {
             if let spec { await service.discardCachedResult(spec) }
             await refreshPreparation()

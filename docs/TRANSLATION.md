@@ -8,9 +8,11 @@ be added later.
 ## What happens when you translate
 
 1. In the player, open **Translate**. Pick the source track and the provider. Any text track
-   (embedded or external) can be the source. Image-based tracks are disabled ("needs OCR, not
-   supported"), Arabic tracks are disabled ("Already Arabic"), and existing translations are listed
-   with an `AR ready` tag.
+   (embedded or external) can be the source, and so can a PGS or VobSub track of an MKV/WebM file:
+   its text is read from the pictures first (see
+   [Image-based subtitles](#image-based-subtitles-pgs--vobsub)). Other image-based tracks are
+   disabled with the reason, Arabic tracks are disabled ("Already Arabic"), and existing
+   translations are listed with an `AR ready` tag.
 2. Sable prepares the job without sending anything: it checks the cache and any checkpoint and
    estimates lines, requests and tokens.
 3. **Paid providers never start without confirmation.** For Claude, a confirmation shows the model
@@ -30,6 +32,46 @@ be added later.
 
 A translation shares its source track's **timing group**: an offset tuned on the English track also
 applies to the Arabic one, and the other way round (see SYNC.md).
+
+## Image-based subtitles (PGS / VobSub)
+
+PGS (Blu-ray) and VobSub (DVD) subtitles are pictures of text. Sable can translate them when they
+are tracks of a **Matroska file (MKV or WebM)**, by reading the text out of the pictures first.
+
+- **Where it runs.** On the iPhone, with Apple's Vision text recognition. It is free and works
+  offline; no picture and no text leaves the device for this step. (The translation afterwards
+  uses the provider you chose, exactly as for a text track.)
+- **In the Translate sheet.** The track has the tags `Embedded` and `Image`. Choosing it starts
+  the reading: "Reading the subtitles from images… 34 % · 212 lines", with **Cancel**. A film's
+  track can take a few minutes. When it is done the sheet continues as for a text track
+  (estimate, confirmation for Claude and the ChatGPT plan, progress, result, export) and notes
+  "Read from images — a few characters may be misread."
+- **Once per track.** The text is cached with the video's other extracted subtitles, so the next
+  time is instant. If you cancel or close the sheet, what was read is kept and the reading
+  continues from there. *Settings › Storage › Clear subtitle cache* removes it.
+- **Keep Sable open while it reads.** iOS pauses apps in the background (also when the iPhone
+  locks); the reading pauses with the app and goes on when Sable is active again. Sable keeps
+  the screen awake while it reads, in the Translate sheet and in a batch.
+- **In a batch.** A video's text tracks are still preferred. A video that has only PGS or VobSub
+  subtitles gets that track ("English · PGS · image") and is read in the batch's reading step.
+- **The result** is a normal Arabic text track, `tr:ar:<image track id>`, drawn by Sable with the
+  timestamps of the pictures. "Show original under translation" shows the text that was read. The
+  image track itself is still drawn by the VLC engine. The video file is never changed.
+- **Language.** The track's language is given to Vision when Vision supports it (English when the
+  file does not say); otherwise Vision detects the language itself.
+- **Two looks.** Each picture is first cleaned up to dark letters on white. When Vision reads
+  nothing from that, or is unsure, it is shown the picture as it looks on screen as well, and the
+  better answer is kept.
+- **Limits.** Recognition makes mistakes, mostly with similar-looking characters (l/I, O/0) and
+  unusual fonts; the translation works from what was read. If no text can be read at all, the
+  sheet says so and offers to try again. **Not supported:** DVB subtitles, other image formats,
+  and image tracks in MP4 or other containers ("Image-based subtitles can only be read from MKV
+  files"). Image tracks still cannot be re-timed or used for guided sync.
+- **How it was checked.** With generated fixtures only: the PGS and VobSub decoders by package
+  tests on Linux, and the app by unit and UI tests on the iOS simulator in CI (the UI tests use a
+  stand-in recogniser; the unit test that runs Vision itself is skipped when the simulator cannot
+  run text recognition). It was **not** tested on a physical iPhone and **not** with subtitles
+  from commercial discs.
 
 ## Providers
 
@@ -303,4 +345,6 @@ the sheet shows live token usage (input includes cache reads and writes) and app
 No live Claude API call was made during development (no key was available): the request and
 response handling is covered by package tests against a fake HTTP client. Apple on-device
 translation, the API-key flow and the background-time behaviour have not been exercised on a
-device; the UI tests use the mock provider.
+device; the UI tests use the mock provider. Reading image-based subtitles has not run on a physical
+iPhone or on subtitles from a commercial disc (speed, memory use and accuracy on real films are
+unknown).

@@ -32,6 +32,9 @@ final class BatchTranslationSheetModel {
         var sourceTrackID: String?
         /// Why the video has no track to translate.
         var unavailable: BatchSourceChooser.Unavailable?
+        /// More exact wording of `unavailable` for image tracks that cannot be read ("This image
+        /// subtitle format (DVB) can't be read").
+        var unavailableDetail: String?
         /// Candidates that already have an Arabic translation.
         var translatedSourceIDs: Set<String> = []
         /// The switch of the row.
@@ -132,6 +135,15 @@ final class BatchTranslationSheetModel {
         }
     }
 
+    /// The reason shown on a video that is left out. Image tracks Sable can read (PGS / VobSub
+    /// in MKV) are sources, so "only image-based subtitles" is left for the ones it cannot read,
+    /// and says why when every such track has the same reason.
+    nonisolated static func unreadableImageDetail(in tracks: [SubtitleTrackDescriptor]) -> String? {
+        let reasons = tracks.filter { $0.kind == .image }.compactMap { SubtitleRepository.imageTrackUnreadableReason($0) }
+        guard let first = reasons.first, reasons.allSatisfy({ $0 == first }) else { return nil }
+        return "Only image-based subtitles. \(first)."
+    }
+
     // MARK: Appearing
 
     func onAppear() async {
@@ -160,13 +172,17 @@ final class BatchTranslationSheetModel {
             }
             let tracks = await services.subtitles.tracks(for: item)
             guard let index = entries.firstIndex(where: { $0.id == id }) else { continue }
-            let choice = BatchSourceChooser.choose(from: tracks, target: target)
-            let candidates = BatchSourceChooser.candidates(in: tracks, target: target)
+            // Image tracks whose text can be read on the device are sources too; a text track is
+            // still preferred (BatchSourceChooser).
+            let readable: BatchSourceChooser.ImageTrackCheck = { SubtitleRepository.canReadImageTrack($0) }
+            let choice = BatchSourceChooser.choose(from: tracks, target: target, readableImage: readable)
+            let candidates = BatchSourceChooser.candidates(in: tracks, target: target, readableImage: readable)
             var entry = entries[index]
             entry.title = item.title
             entry.candidates = candidates
             entry.sourceTrackID = choice.sourceTrackID
             entry.unavailable = choice.unavailable
+            entry.unavailableDetail = choice.unavailable == .imageOnly ? Self.unreadableImageDetail(in: tracks) : nil
             entry.translatedSourceIDs = Set(candidates.map(\.id).filter {
                 BatchSourceChooser.existingTranslation(of: $0, in: tracks, target: target) != nil
             })

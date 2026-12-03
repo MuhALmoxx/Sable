@@ -58,6 +58,11 @@ final class BatchTranslationCoordinator {
     private(set) var startProblem: String?
     /// The batch sheet is on screen (on-device translation only runs while it is).
     private(set) var isSheetVisible = false
+    /// While preparing ("Reading subtitles 3 of 12"): how far the reading of the current video's
+    /// image subtitle track is. nil for text tracks and when nothing is being prepared.
+    private(set) var readingDetail: SubtitleOCRProgress?
+    /// Videos whose turn is reading an image subtitle track right now, with how far each is.
+    private(set) var imageReading: [UUID: SubtitleOCRProgress] = [:]
 
     @ObservationIgnored private weak var services: AppServices?
     /// The task that walks one video through its turn.
@@ -213,6 +218,8 @@ final class BatchTranslationCoordinator {
         prepareTask = nil
         pendingPlan = nil
         preparation = nil
+        readingDetail = nil
+        updateKeepAwake()
     }
 
     /// Confirmation first for paid and plan providers; free providers start at once. Resuming or
@@ -422,7 +429,7 @@ final class BatchTranslationCoordinator {
             guard let item = services.library.item(id: request.videoID) else { continue }
             let tracks = await services.subtitles.tracks(for: item)
             guard isCurrentPreparation(generation) else { return nil }
-            guard let track = tracks.first(where: { $0.id == request.sourceTrackID }), track.kind == .text else {
+            guard let track = tracks.first(where: { $0.id == request.sourceTrackID }), Self.isUsableSource(track) else {
                 reading.unreadable += 1
                 reading.items.append(BatchQueue.NewItem(videoID: item.id, title: item.title, sourceTrackID: request.sourceTrackID,
                                                         problem: "That subtitle track is no longer available for this video."))
@@ -437,7 +444,12 @@ final class BatchTranslationCoordinator {
                 continue
             }
             do {
-                let document = try await services.subtitles.document(for: track, item: item)
+                // An image track is read from its pictures here (once; the result is cached).
+                let document = try await sourceDocument(of: track, item: item, services: services) { [weak self] progress in
+                    guard let self, self.prepareGeneration == generation else { return }
+                    self.readingDetail = progress
+                    self.updateKeepAwake()
+                }
                 guard isCurrentPreparation(generation) else { return nil }
                 let spec = service.makeSpec(itemID: item.id, track: track, document: document, providerID: providerID)
                 let work: CostEstimate
@@ -469,6 +481,26 @@ final class BatchTranslationCoordinator {
 
     private func isCurrentPreparation(_ generation: Int) -> Bool {
         generation == prepareGeneration && !Task.isCancelled
+    }
+
+    /// A track a batch can translate: text, or an image track whose text can be read on the
+    /// device (PGS / VobSub in MKV).
+    nonisolated static func isUsableSource(_ track: SubtitleTrackDescriptor) -> Bool {
+        track.kind == .text || SubtitleRepository.canReadImageTrack(track)
+    }
+
+    /// The document of a source track. An image track is read with text recognition, which can
+    /// take minutes the first time: `onReading` hears how far it is, and nil when it has ended.
+    private func sourceDocument(of track: SubtitleTrackDescriptor, item: MediaItem, services: AppServices,
+                                onReading: @escaping (SubtitleOCRProgress?) -> Void) async throws -> SubtitleDocument {
+        guard track.kind == .image else {
+            return try await services.subtitles.document(for: track, item: item)
+        }
+        onReading(.zero)
+        defer { onReading(nil) }
+        return try await services.subtitles.imageDocument(for: track, item: item) { progress in
+            onReading(progress)
+        }
     }
 
     // MARK: Running
@@ -516,7 +548,7 @@ final class BatchTranslationCoordinator {
 
         let tracks = await services.subtitles.tracks(for: item)
         guard owns(videoID, token) else { return }
-        guard let track = tracks.first(where: { $0.id == entry.sourceTrackID }), track.kind == .text else {
+        guard let track = tracks.first(where: { $0.id == entry.sourceTrackID }), Self.isUsableSource(track) else {
             update { $0.fail(videoID, message: "That subtitle track is no longer available for this video.", scope: .item) }
             return
         }
@@ -542,7 +574,11 @@ final class BatchTranslationCoordinator {
 
         let document: SubtitleDocument
         do {
-            document = try await services.subtitles.document(for: track, item: item)
+            // The video's "Reading" step: an image track that was not read yet is read here.
+            document = try await sourceDocument(of: track, item: item, services: services) { [weak self] progress in
+                guard let self, self.activeRuns[videoID] == token else { return }
+                self.imageReading[videoID] = progress
+            }
         } catch {
             guard owns(videoID, token) else { return }
             update { $0.fail(videoID, message: "Couldn't read this subtitle track. \(readableMessage(for: error))", scope: .item) }
@@ -622,6 +658,7 @@ final class BatchTranslationCoordinator {
             activeRuns[videoID] = nil
             runners[videoID] = nil
             jobKeys[videoID] = nil
+            if imageReading[videoID] != nil { imageReading[videoID] = nil }
             contentHolders = contentHolders.filter { $0.value != videoID }
             // A turn never ends while its video still counts as running.
             if queue?.item(videoID)?.state.isActive == true {
@@ -640,6 +677,7 @@ final class BatchTranslationCoordinator {
         runners.removeAll()
         activeRuns.removeAll()
         contentHolders.removeAll()
+        if !imageReading.isEmpty { imageReading.removeAll() }
     }
 
     /// Every change to the batch goes through here: it is saved, a batch that is no longer
@@ -678,17 +716,22 @@ final class BatchTranslationCoordinator {
 
     // MARK: Screen awake
 
-    /// The screen stays awake while a batch runs. The player sets the same flag for playback, so
-    /// it is re-asserted while the batch runs and only released here when no player is open; an
-    /// open player sets it to its own state when the batch stops (`PlayerContentView`).
+    /// A batch is running, or image subtitles are being read while one is prepared (that takes
+    /// minutes, and a locked iPhone suspends the reading).
+    private var wantsScreenAwake: Bool { queue?.state == .running || readingDetail != nil }
+
+    /// The screen stays awake while a batch runs and while image subtitles are read for one. The
+    /// player sets the same flag for playback, so it is re-asserted meanwhile and only released
+    /// here when no player is open; an open player sets it to its own state when the batch stops
+    /// (`PlayerContentView`).
     private func updateKeepAwake() {
-        if queue?.state == .running {
+        if wantsScreenAwake {
             guard keepAwakeTask == nil else { return }
             UIApplication.shared.isIdleTimerDisabled = true
             keepAwakeTask = Task { [weak self] in
                 while !Task.isCancelled {
                     try? await Task.sleep(nanoseconds: 5_000_000_000)
-                    guard !Task.isCancelled, let self, self.queue?.state == .running else { return }
+                    guard !Task.isCancelled, let self, self.wantsScreenAwake else { return }
                     if !UIApplication.shared.isIdleTimerDisabled { UIApplication.shared.isIdleTimerDisabled = true }
                 }
             }

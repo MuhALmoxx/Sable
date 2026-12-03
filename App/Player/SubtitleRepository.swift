@@ -1,22 +1,28 @@
 import Foundation
 import SubtitleKit
 import LibraryKit
+import TranslationKit
 
-// OWNER: playback agent.
+// OWNER: playback agent. Image subtitle reading (docs/IMAGE-SUBTITLES.md): translation agent.
 @MainActor
 final class SubtitleRepository {
     let library: LibraryStore
     let probe: MediaProbeService
+    /// Reads the text of image subtitle pictures (Vision; tests and `-mockOCR` use another one).
+    var recognizer: any SubtitleTextRecognizing
 
     private var probeCache: [UUID: MediaProbeResult] = [:]
     private var memoryCache: [String: SubtitleDocument] = [:]
     private var memoryOrder: [String] = []
     private let memoryLimit = 12
     private var matroskaJobs: [UUID: ExtractionJob] = [:]
+    /// Readings of image tracks that are running, by "<item id>|<track id>".
+    private var imageJobs: [String: ImageReadingJob] = [:]
 
-    init(library: LibraryStore, probe: MediaProbeService) {
+    init(library: LibraryStore, probe: MediaProbeService, recognizer: (any SubtitleTextRecognizing)? = nil) {
         self.library = library
         self.probe = probe
+        self.recognizer = recognizer ?? SubtitleOCRService.makeDefault()
     }
 
     // MARK: Probe cache
@@ -77,12 +83,14 @@ final class SubtitleRepository {
 
     // MARK: Documents
 
-    /// Loads a text track's document. Embedded tracks are extracted once (progress 0...1) and
-    /// cached under Extracted/<itemID>/. Throws for image-based tracks.
+    /// Loads a track's document. Embedded tracks are extracted once (progress 0...1) and cached
+    /// under Extracted/<itemID>/. An image-based track (PGS / VobSub in Matroska) is read with
+    /// text recognition, which takes a while the first time (see `imageDocument`); image tracks
+    /// that cannot be read throw.
     func document(for track: SubtitleTrackDescriptor, item: MediaItem,
                   progress: ((Double) -> Void)? = nil) async throws -> SubtitleDocument {
         guard track.kind == .text else {
-            throw PlayerError("“\(track.title)” is an image-based subtitle track (\(Self.imageCodecLabel(track))). Sable can't read it as text, so it can't be translated or synced; the VLC engine can still display it.")
+            return try await imageDocument(for: track, item: item) { reading in progress?(reading.fraction) }
         }
         switch track.origin {
         case let .external(fileName):
@@ -325,6 +333,131 @@ final class SubtitleRepository {
             memoryCache[evicted] = nil
         }
     }
+
+    // MARK: Image subtitles (docs/IMAGE-SUBTITLES.md)
+
+    /// True for an image track whose text can be read from its pictures: PGS and VobSub tracks
+    /// of a Matroska file.
+    nonisolated static func canReadImageTrack(_ track: SubtitleTrackDescriptor) -> Bool {
+        SubtitleOCRSupport.canRead(track)
+    }
+
+    /// Why an image track cannot be read ("Image-based subtitles can only be read from MKV
+    /// files", "This image subtitle format (DVB) can't be read"); nil when it can be read, and
+    /// for text tracks.
+    nonisolated static func imageTrackUnreadableReason(_ track: SubtitleTrackDescriptor) -> String? {
+        SubtitleOCRSupport.unreadableReason(track)
+    }
+
+    /// "emb:mkv:7" -> "emb_mkv_7.ocr-partial.json": what a reading that was stopped has read.
+    nonisolated static func partialReadingFileName(for trackID: String) -> String {
+        String(cacheFileName(for: trackID).dropLast(".json".count)) + ".ocr-partial.json"
+    }
+
+    /// The document of an embedded track when an earlier extraction or reading left it in the
+    /// cache; nil otherwise. Never starts an extraction or a reading.
+    func cachedEmbeddedDocument(for track: SubtitleTrackDescriptor, item: MediaItem) async -> SubtitleDocument? {
+        guard case .embedded = track.origin else { return nil }
+        let key = "\(item.id.uuidString)|\(track.id)"
+        if let cached = memoryCache[key] { return cached }
+        let cacheURL = extractionDirectory(for: item.id).appendingPathComponent(Self.cacheFileName(for: track.id))
+        guard let cached = await Task.detached(priority: .userInitiated, operation: { Self.readCache(cacheURL) }).value else {
+            return nil
+        }
+        remember(cached, key: key)
+        return cached
+    }
+
+    /// The text of a readable image track (see `canReadImageTrack`): its pictures are decoded and
+    /// handed to the text recogniser one by one on a background task. The result is cached next
+    /// to the extracted text tracks, so this happens once per video and track; what a stopped
+    /// reading has read is kept in a partial-progress file and not recognised again. Callers
+    /// asking for the same track share one reading. A caller that is cancelled stops waiting at
+    /// once; the reading itself stops when nobody waits for it any more.
+    func imageDocument(for track: SubtitleTrackDescriptor, item: MediaItem,
+                       progress: ((SubtitleOCRProgress) -> Void)? = nil) async throws -> SubtitleDocument {
+        guard track.kind == .image, Self.canReadImageTrack(track), case let .embedded(_, streamID, _) = track.origin else {
+            let reason = Self.imageTrackUnreadableReason(track) ?? "Sable can't read it as text"
+            throw PlayerError("“\(track.title)” is an image-based subtitle track (\(Self.imageCodecLabel(track))). \(reason). The VLC engine can still display it.")
+        }
+        let key = "\(item.id.uuidString)|\(track.id)"
+        if let cached = memoryCache[key] { return cached }
+        let directory = extractionDirectory(for: item.id)
+        let cacheURL = directory.appendingPathComponent(Self.cacheFileName(for: track.id))
+        // A reading that is running has not written the cache yet.
+        if runningImageJob(key) == nil,
+           let cached = await Task.detached(priority: .userInitiated, operation: { Self.readCache(cacheURL) }).value {
+            remember(cached, key: key)
+            return cached
+        }
+        try Task.checkCancellation()
+
+        let job: ImageReadingJob
+        if let running = runningImageJob(key) {
+            job = running
+        } else {
+            job = startImageJob(key: key, track: track, streamID: streamID, mediaURL: library.mediaURL(for: item), cacheURL: cacheURL,
+                                partialURL: directory.appendingPathComponent(Self.partialReadingFileName(for: track.id)))
+            imageJobs[key] = job
+        }
+        let token = UUID()
+        if let progress { job.addListener(token, progress) }
+        defer { job.removeListener(token) }
+        let document = try await withTaskCancellationHandler {
+            try await job.wait(token)
+        } onCancel: {
+            Task { @MainActor in job.abandon(token) }
+        }
+        remember(document, key: key)
+        return document
+    }
+
+    /// The reading of `key` that callers can still join (not one that every caller gave up on:
+    /// it is stopping, and joining it would fail the new request with a spurious cancellation).
+    private func runningImageJob(_ key: String) -> ImageReadingJob? {
+        guard let job = imageJobs[key], !job.isAbandoned, !job.isFinished else { return nil }
+        return job
+    }
+
+    private func startImageJob(key: String, track: SubtitleTrackDescriptor, streamID: Int, mediaURL: URL, cacheURL: URL,
+                               partialURL: URL) -> ImageReadingJob {
+        let job = ImageReadingJob()
+        // One reading per video and track at a time: a reading that was given up on first
+        // finishes saving what it read, then this one continues from there.
+        let previous = imageJobs[key]?.task
+        let recognizer = self.recognizer
+        let request = SubtitleOCRPipeline.Request(mediaURL: mediaURL, trackNumber: streamID, language: track.language,
+                                                  title: track.title, recognizerID: recognizer.identifier,
+                                                  cacheURL: cacheURL, checkpointURL: partialURL)
+        let latest = ReadingProgressBox()
+        let relay: @Sendable (SubtitleOCRProgress) -> Void = { progress in
+            latest.set(progress)
+            Task { @MainActor in job.report(progress) }
+        }
+        job.task = Task.detached(priority: .userInitiated) { [weak self] in
+            _ = await previous?.value
+            let result: Result<SubtitleDocument, Error>
+            do {
+                // Decoding and recognising are synchronous: the whole reading runs on this
+                // background task, never on the main actor.
+                let document = try SubtitleOCRPipeline.read(request, recognize: { image, context in
+                    try recognizer.recognizeText(in: image, context: context)
+                }, progress: relay, isCancelled: { Task.isCancelled })
+                result = .success(document)
+            } catch {
+                result = .failure(error)
+            }
+            // The last progress step may still be on its way to the main actor: hand it over with
+            // the result, so every caller hears the end before it gets its document.
+            await job.finish(result, lastProgress: latest.value)
+            await self?.imageJobEnded(job, key: key)
+        }
+        return job
+    }
+
+    private func imageJobEnded(_ job: ImageReadingJob, key: String) {
+        if imageJobs[key] === job { imageJobs[key] = nil }
+    }
 }
 
 /// One background extraction shared by every caller waiting for it.
@@ -353,5 +486,92 @@ private final class ExtractionJob {
     func waiterCancelled() {
         cancelledWaiters += 1
         if cancelledWaiters >= waiters { task?.cancel() }
+    }
+}
+
+/// One reading of an image subtitle track, shared by every caller waiting for it. Like
+/// `ExtractionJob`, but a caller that is cancelled is released at once (a reading can take
+/// minutes), while the reading goes on for the callers that are left.
+@MainActor
+private final class ImageReadingJob {
+    /// The background task that reads the track; it ends by calling `finish`.
+    var task: Task<Void, Never>?
+    /// Every caller gave up on this reading; it is stopping.
+    private(set) var isAbandoned = false
+    private var waiters: [UUID: CheckedContinuation<SubtitleDocument, Error>] = [:]
+    private var abandonedTokens: Set<UUID> = []
+    private var listeners: [UUID: (SubtitleOCRProgress) -> Void] = [:]
+    private var latest: SubtitleOCRProgress?
+    private var result: Result<SubtitleDocument, Error>?
+
+    var isFinished: Bool { result != nil }
+
+    /// `listener` hears every step from now on, starting with the latest one.
+    func addListener(_ token: UUID, _ listener: @escaping (SubtitleOCRProgress) -> Void) {
+        listeners[token] = listener
+        if let latest { listener(latest) }
+    }
+
+    func removeListener(_ token: UUID) {
+        listeners[token] = nil
+    }
+
+    /// Progress from the reading (steps that arrive out of order are dropped).
+    func report(_ progress: SubtitleOCRProgress) {
+        guard result == nil else { return }
+        if let latest, progress.lines < latest.lines || progress.fraction < latest.fraction { return }
+        latest = progress
+        for listener in listeners.values { listener(progress) }
+    }
+
+    /// Waits for the reading to end. Throws `CancellationError` when `abandon(token)` is called.
+    func wait(_ token: UUID) async throws -> SubtitleDocument {
+        if let result { return try result.get() }
+        if abandonedTokens.contains(token) { throw CancellationError() }
+        return try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<SubtitleDocument, Error>) in
+            waiters[token] = continuation
+        }
+    }
+
+    /// The caller behind `token` was cancelled: it stops waiting now. The reading is cancelled
+    /// when no caller is left (what it has read stays in the partial-progress file).
+    func abandon(_ token: UUID) {
+        abandonedTokens.insert(token)
+        listeners[token] = nil
+        if let continuation = waiters.removeValue(forKey: token) {
+            continuation.resume(throwing: CancellationError())
+        }
+        if waiters.isEmpty, result == nil {
+            isAbandoned = true
+            task?.cancel()
+        }
+    }
+
+    func finish(_ result: Result<SubtitleDocument, Error>, lastProgress: SubtitleOCRProgress?) {
+        guard self.result == nil else { return }
+        if let lastProgress { report(lastProgress) }
+        self.result = result
+        let waiting = waiters
+        waiters.removeAll()
+        listeners.removeAll()
+        for continuation in waiting.values { continuation.resume(with: result) }
+    }
+}
+
+/// The latest progress step of a reading, written on its background task.
+private final class ReadingProgressBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var stored: SubtitleOCRProgress?
+
+    var value: SubtitleOCRProgress? {
+        lock.lock()
+        defer { lock.unlock() }
+        return stored
+    }
+
+    func set(_ progress: SubtitleOCRProgress) {
+        lock.lock()
+        stored = progress
+        lock.unlock()
     }
 }

@@ -68,7 +68,8 @@ with the exact diff; the integrator applies it. Adding new files inside your own
   own presentation detents + background interaction; present them with a plain `.sheet`.
 - Track ids: `ext:<uuid>`, `emb:mkv:<trackNumber>`, `emb:mp4:<trackID>`, `tr:<lang>:<sourceTrackID>`.
 - Image-based subtitle tracks (`kind == .image`) are listed and labelled "image-based", are never
-  offered for translation/guided sync, and on VLC are rendered natively.
+  offered for guided sync, and on VLC are rendered natively. PGS/VobSub tracks in Matroska can be
+  a translation source: `SubtitleRepository.imageDocument` reads their text (IMAGE-SUBTITLES.md).
   When one is selected, `PlayerSession.activeSubtitle` holds it with an EMPTY document (VLC draws it);
   Sync/Translation must check `activeSubtitle?.descriptor.kind == .text` before using its cues.
 - `PlaybackMemory.subtitleTrackID`: nil = never chosen (auto default), "off" = explicitly off.

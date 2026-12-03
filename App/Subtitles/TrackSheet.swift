@@ -108,10 +108,12 @@ struct TrackSheet: View {
     private func detail(for track: SubtitleTrackDescriptor) -> String? {
         guard track.kind == .image else { return nil }
         let codec = SubtitleRepository.imageCodecLabel(track)
-        if session.engineKind == .vlc {
-            return "Image-based (\(codec)): drawn by the VLC engine. It can't be translated or synced."
+        let drawing = session.engineKind == .vlc ? "drawn by the VLC engine" : "needs the VLC engine"
+        if SubtitleRepository.canReadImageTrack(track) {
+            // PGS / VobSub in MKV: Translate reads the text out of the pictures on the device.
+            return "Image-based (\(codec)): \(drawing). Translate can read its text on this iPhone; it can't be synced."
         }
-        return "Image-based (\(codec)): needs the VLC engine. It can't be translated or synced."
+        return "Image-based (\(codec)): \(drawing). It can't be translated or synced."
     }
 
     static func tags(for track: SubtitleTrackDescriptor) -> [String] {

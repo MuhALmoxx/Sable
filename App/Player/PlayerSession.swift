@@ -711,6 +711,10 @@ final class PlayerSession {
             if case let .translated(sourceTrackID, _, _) = descriptor.origin {
                 if let previous, previous.descriptor.id == sourceTrackID, previous.descriptor.kind == .text {
                     original = previous.document
+                } else if let source = subtitleTracks.first(where: { $0.id == sourceTrackID }), source.kind == .image {
+                    // Translated from an image track: the original line is the text an earlier
+                    // reading recognised and cached. Showing a translation never starts a reading.
+                    original = await services.subtitles.cachedEmbeddedDocument(for: source, item: item)
                 } else {
                     original = try? await self.document(for: sourceTrackID)
                 }

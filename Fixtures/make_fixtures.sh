@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Regenerates every media fixture from Fixtures/src with ffmpeg (no third-party footage).
-#   Fixtures/UITestFixtures/   bundled into DEBUG app builds for UI tests (seeded with -seedLibrary)
+#   Fixtures/UITestFixtures/   bundled into DEBUG app builds for UI tests (seeded with -seedLibrary,
+#                              the image-subtitle video with -seedImageSubtitles)
 #   Packages/SableKit/Tests/SubtitleKitTests/Fixtures/   used by Linux/macOS unit tests
 # Video: Conway's Game of Life in the app accent colour (nearest-neighbour upscaled -> pixel art).
 # Audio: "speech" bursts that start exactly at each cue start in src/sample.en.srt, so guided sync
@@ -70,5 +71,9 @@ done
 cp src/sample.late2500.en.srt "$OUT_UI/night-roof.late.en.srt"
 cp src/sample.en.srt src/sample.en.ass src/sample.fr.srt src/sample.late2500.en.srt src/sample.en.vtt "$OUT_UNIT/"
 cp "$OUT_UI/night-roof.mkv" "$OUT_UNIT/night-roof.mkv"
+
+# Image subtitles (PGS + VobSub, with a manifest of their cues): night-roof.pgs.mkv for the app,
+# night-roof.pgs-subs.mkv (no video) for the unit tests. Needs python3 with Pillow.
+python3 make_image_subtitle_fixtures.py
 rm -rf .work
 ls -la "$OUT_UI" "$OUT_UNIT"

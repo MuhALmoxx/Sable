@@ -63,8 +63,9 @@ No Sable account, no tracking, no Sable server. MIT-licensed.
   external SRT, WebVTT, ASS and SSA files.
 - Drawn by Sable on both engines, with adjustable size (60–200 %), outline/shadow/box background
   and font. Arabic is always set in IBM Plex Sans Arabic, right to left.
-- Image-based tracks (PGS/VobSub/DVB) are labelled and rendered natively by the VLC engine; they
-  cannot be translated or re-timed.
+- Image-based tracks (PGS/VobSub/DVB) are labelled and rendered natively by the VLC engine. PGS
+  and VobSub tracks in MKV files can be translated: Sable reads their text on the iPhone first
+  ([details](#translation)). Image-based tracks cannot be re-timed.
 
 **Translation**
 - Whole-track English→Arabic translation that produces a new track with identical timing.
@@ -163,7 +164,7 @@ Settings › *Use VLC engine for every file* forces VLC, which also removes Pict
 | **Video** | H.264, HEVC and (device-dependent) ProRes, hardware-decoded; AV1 only on iPhones with AV1 hardware decoding (iPhone 15 Pro and later) | H.264 and HEVC (hardware via VideoToolbox), VP8/VP9, AV1 (software, dav1d), MPEG-1/2, MPEG-4 Part 2 (DivX/Xvid), VC-1/WMV, Theora |
 | **Audio** | AAC, ALAC, MP3, AC-3, E-AC-3 | AAC, MP3, AC-3/E-AC-3, DTS, TrueHD, FLAC, Opus, Vorbis, ALAC, WMA, PCM |
 | **Text subtitles** | drawn by Sable (embedded `tx3g`/`mov_text` + external files) | drawn by Sable (embedded SRT/ASS/SSA/WebVTT + external files) |
-| **Image subtitles** | not listed (image tracks in MP4 are not detected) | PGS, VobSub, DVB rendered natively by VLC |
+| **Image subtitles** | not listed (image tracks in MP4 are not detected) | PGS, VobSub, DVB rendered natively by VLC; PGS and VobSub in MKV/WebM can be read as text for translation |
 | **Picture in Picture** | yes | no |
 | **In the background** | continues in Picture in Picture | pauses |
 | **Hardware decoding** | yes | H.264/HEVC via VideoToolbox; other codecs in software |
@@ -189,7 +190,8 @@ Honest notes:
 | WebVTT | yes | yes (`S_TEXT/WEBVTT`, `D_WEBVTT/*`) | `wvtt` decoded, untested on real files | yes |
 | ASS / SSA | yes | yes (`S_TEXT/ASS`, `S_TEXT/SSA`) | n/a | yes |
 | MP4 timed text (`tx3g`/`mov_text`) | n/a | n/a | yes | yes |
-| PGS / VobSub / DVB (image) | n/a | listed; VLC renders them | not listed | **no** (needs OCR) |
+| PGS / VobSub (image) | n/a | listed; VLC renders them | not listed | translatable (the text is read on the iPhone first); no guided sync |
+| DVB and other image formats | n/a | listed; VLC renders them | not listed | no |
 | CEA-608/708 captions | n/a | n/a | listed as unsupported | no |
 
 - **Text encodings** are detected automatically: UTF-8 (with or without BOM), UTF-16 (with BOM, or
@@ -200,10 +202,12 @@ Honest notes:
   positioning (`\pos`, `\move`, WebVTT regions), fades, transforms, karaoke, borders, shadows,
   blur, rotation, scaling, margins, drawings and CSS. Sable's own subtitle style applies instead,
   so typeset signs show as plain text.
-- **Image-based subtitles** (PGS from Blu-ray, VobSub from DVD, DVB) are pictures, not text. Sable
-  cannot read them, because OCR is **not implemented**. They are labelled `IMAGE`, rendered
-  natively by the VLC engine (Sable's overlay is not used), and are not offered for translation,
-  guided sync or timing adjustment. Import a text (SRT) version to translate or re-time them.
+- **Image-based subtitles** (PGS from Blu-ray, VobSub from DVD, DVB) are pictures, not text. They
+  are labelled `IMAGE` and rendered natively by the VLC engine (Sable's overlay is not used). PGS
+  and VobSub tracks in MKV/WebM files can be **translated**: Sable reads the text out of the
+  pictures on the iPhone and translates that (see [Translation](#translation)). They are not
+  offered for guided sync or timing adjustment, and DVB tracks and image tracks in other
+  containers cannot be read; import a text (SRT) version for those.
 - **Default track:** if you never chose a track for a video, Sable selects the embedded text track
   flagged *default* (otherwise the first English one). Turning subtitles off is remembered.
 
@@ -246,6 +250,18 @@ How it works:
 - The translated track shares the source's timing, so an offset fixed on English also fixes the
   Arabic.
 
+**Image-based subtitles (PGS / VobSub).** A PGS or VobSub track in an MKV or WebM file can be the
+source too. Choosing it first **reads** the track: Sable decodes the subtitle pictures and Apple's
+Vision text recognition turns them into text. This runs on the iPhone, costs nothing and sends
+nothing anywhere. The sheet shows the progress and the number of lines read, with **Cancel**; it
+can take a few minutes for a film. The result is kept, so each track is read once, and a reading
+that was stopped continues where it stopped. After that the track is translated like any other,
+and the Arabic track is a normal text track with the pictures' timestamps. Recognition is not
+perfect: a few characters may be misread, and the translation works from what was read. Keep Sable
+open while it reads (the screen stays awake meanwhile): iOS pauses apps in the background, and
+the reading goes on when you return.
+DVB subtitles and image tracks outside MKV/WebM cannot be read.
+
 **ChatGPT plan (OpenAI preview).** In Settings › Translation, **Sign in with ChatGPT** opens
 OpenAI's sign-in page in a browser sheet; the redirect comes back to a small receiver Sable runs on
 `127.0.0.1` on the iPhone, and the tokens are stored only in the Keychain (this device only). It
@@ -269,7 +285,9 @@ Translate the subtitles of several videos, such as the episodes of a season, in 
 2. Tap **Translate…**. Sable lists each video with the subtitle track it will translate, chosen
    the same way as in the Translate sheet (the English default track, else the first English one).
    Tap the track to choose another one of that video; turn a video's switch off to leave it out.
-   Videos without text subtitles are listed with the reason and left out.
+   A video whose only subtitles are PGS or VobSub pictures in an MKV file is included with that
+   track ("English · PGS · image"); its text is read on the iPhone in the reading step. Videos
+   without usable subtitles are listed with the reason and left out.
 3. Choose the provider. It is the same list, model choice, API key and ChatGPT sign-in as for a
    single video.
 4. Tap **Translate all**. Sable first reads the subtitles of every video. Apple on-device
@@ -407,7 +425,10 @@ Manual run with simulator tests on any branch:
 and the hosted unit tests and UI journey tests on an iOS simulator. **No testing has been done on a
 physical iPhone**, so hardware decoding, Picture in Picture, background behaviour, Apple's
 on-device translation (which does not run in the Simulator; the UI tests use a mock provider) and
-installing the sideloaded IPA are unverified. No live Claude API call has been made. **Sign in with
+installing the sideloaded IPA are unverified. Reading image-based subtitles (PGS/VobSub) is
+covered only by tests with generated fixtures (the decoders by package tests, the app by simulator
+tests); it has never run on a physical iPhone or on subtitles from a commercial disc. No live
+Claude API call has been made. **Sign in with
 ChatGPT is untested end-to-end**: no ChatGPT account or device was available, so no real sign-in or
 plan-backed translation has run (CI checks only the signed-out Settings block, the loopback
 receiver and the Keychain store). See [docs/TESTING.md](docs/TESTING.md).
@@ -428,8 +449,9 @@ App/                    iOS app (SwiftUI; UIKit where needed)
   Resources/            asset catalog, bundled fonts
 Packages/SableKit/      Foundation-only Swift package, tested on Linux and macOS
   SubtitleKit/          cue model, SRT/VTT/ASS parsers, SRT writer, Matroska reader,
-                        tx3g decoder, timing + sync math
-  TranslationKit/       provider protocol, chunking, validation, resumable engine, Claude provider
+                        tx3g decoder, PGS/VobSub picture decoders, timing + sync math
+  TranslationKit/       provider protocol, chunking, validation, resumable engine, Claude provider,
+                        reading image subtitles as text (minus the recogniser, which is in the app)
   LibraryKit/           media items, playback memory, library store (with the rules for the
                         Sable folder in Files: scan, rename/delete handling, sidecar subtitles),
                         timing store

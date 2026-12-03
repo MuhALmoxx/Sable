@@ -276,3 +276,22 @@ extension AX {
         static let showInFiles = "filesFolder.showInFiles"
     }
 }
+
+// MARK: - Image subtitles read as text on the device (docs/IMAGE-SUBTITLES.md): Translate and batch sheets.
+extension AX {
+    enum ImageSubtitles {
+        /// The reading stage: its progress bar (value "34 percent").
+        static let readingProgress = "imageSubtitles.readingProgress"
+        /// "Reading the subtitles from images… 34 % · 212 lines".
+        static let readingLabel = "imageSubtitles.readingLabel"
+        /// "Text recognition runs on this iPhone. Nothing is sent."
+        static let onDeviceNote = "imageSubtitles.onDeviceNote"
+        /// Cancel while the Translate sheet reads an image track.
+        static let cancelReading = "imageSubtitles.cancelReading"
+        /// The message after Cancel, and the button that goes on from what was read.
+        static let readingStopped = "imageSubtitles.readingStopped"
+        static let continueReading = "imageSubtitles.continueReading"
+        /// "Read from images — a few characters may be misread."
+        static let note = "imageSubtitles.note"
+    }
+}

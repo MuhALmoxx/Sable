@@ -73,7 +73,7 @@ struct BatchTranslationSheet: View {
         case .review:
             reviewContent
         case .reading:
-            BatchReadingView(progress: model.coordinator.readingProgress)
+            BatchReadingView(progress: model.coordinator.readingProgress, imageProgress: model.coordinator.readingDetail)
         case .confirm:
             confirmContent
         case .progress:
@@ -183,7 +183,7 @@ struct BatchTranslationSheet: View {
                                           onCancel: { model.coordinator.cancelPreparation() },
                                           onConfirm: { model.coordinator.confirm() })
                 } else if model.coordinator.readingProgress != nil {
-                    BatchReadingView(progress: model.coordinator.readingProgress)
+                    BatchReadingView(progress: model.coordinator.readingProgress, imageProgress: model.coordinator.readingDetail)
                 } else {
                     pauseSection(queue)
                 }
@@ -195,6 +195,7 @@ struct BatchTranslationSheet: View {
                 SectionLabel("Videos", trailing: "\(queue.settings.concurrency) at a time")
                 ForEach(queue.items) { item in
                     BatchProgressRow(item: item, title: model.coordinator.title(for: item),
+                                     reading: model.coordinator.imageReading[item.videoID],
                                      onRetry: { model.coordinator.retryFailed([item.videoID]) })
                 }
             }
@@ -344,20 +345,34 @@ struct BatchBottomBar<Content: View>: View {
     }
 }
 
-/// "Reading subtitles 3 of 12", before anything is sent.
+/// "Reading subtitles 3 of 12", before anything is sent. While the current video's subtitles
+/// are pictures (PGS / VobSub), `imageProgress` says how far their reading is.
 struct BatchReadingView: View {
     let progress: (done: Int, total: Int)?
+    var imageProgress: SubtitleOCRProgress? = nil
 
     var body: some View {
         let done = progress?.done ?? 0
         let total = progress?.total ?? 0
+        // The video being read counts by how far its pictures are read.
+        let current = done < total ? (imageProgress?.fraction ?? 0) : 0
         VStack(alignment: .leading, spacing: Spacing.sm) {
             SectionLabel("Reading subtitles")
-            PixelProgressBar(value: total > 0 ? Double(done) / Double(total) : 0, height: 8)
+            PixelProgressBar(value: total > 0 ? (Double(done) + current) / Double(total) : 0, height: 8)
                 .accessibilityLabel("Reading subtitles")
             Text(verbatim: "Reading subtitles \(min(done + 1, max(total, 1))) of \(max(total, 1))")
                 .font(Typo.mono).foregroundStyle(Palette.textPrimary)
                 .accessibilityIdentifier(AX.Batch.reading)
+            if let imageProgress {
+                Text(verbatim: ImageSubtitleWording.readingLine(imageProgress))
+                    .font(Typo.mono).foregroundStyle(Palette.textPrimary)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .accessibilityIdentifier(AX.ImageSubtitles.readingLabel)
+                Text(verbatim: ImageSubtitleWording.onDeviceNote)
+                    .font(Typo.reading).foregroundStyle(Palette.textTertiary)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .accessibilityIdentifier(AX.ImageSubtitles.onDeviceNote)
+            }
             Text("Embedded tracks are extracted once. Nothing is sent yet.")
                 .font(Typo.reading).foregroundStyle(Palette.textTertiary)
                 .fixedSize(horizontal: false, vertical: true)
@@ -414,8 +429,9 @@ struct BatchReviewRow: View {
             Text("Reading tracks…")
                 .font(Typo.callout).foregroundStyle(Palette.textTertiary)
         } else if let reason = entry.unavailable {
-            Text(verbatim: BatchTranslationSheetModel.reasonText(reason))
+            Text(verbatim: entry.unavailableDetail ?? BatchTranslationSheetModel.reasonText(reason))
                 .font(Typo.callout).foregroundStyle(Palette.textTertiary)
+                .fixedSize(horizontal: false, vertical: true)
                 .accessibilityIdentifier(AX.Batch.source(entry.title))
         } else if let source = entry.source {
             let label = BatchSourceChooser.label(for: source)
@@ -465,11 +481,19 @@ struct BatchReviewRow: View {
     }
 }
 
-/// One video in the progress list.
+/// One video in the progress list. `reading`: how far the reading of its image subtitle track
+/// is, while its turn is at that step.
 struct BatchProgressRow: View {
     let item: BatchQueue.Item
     let title: String
+    var reading: SubtitleOCRProgress? = nil
     let onRetry: () -> Void
+
+    /// "Reading", or "Reading from images · 34 % · 212 lines" while pictures are read.
+    private var stateText: String {
+        if item.state == .reading, let reading { return ImageSubtitleWording.batchRowLine(reading) }
+        return BatchFormat.stateText(item)
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: Spacing.xs) {
@@ -482,10 +506,12 @@ struct BatchProgressRow: View {
                         Text(verbatim: item.sourceLabel)
                             .font(Typo.callout).foregroundStyle(Palette.textTertiary)
                     }
-                    Text(verbatim: BatchFormat.stateText(item))
+                    Text(verbatim: stateText)
                         .font(Typo.callout).foregroundStyle(tint)
                     if item.state == .translating || (item.state == .paused && item.completedLines > 0) {
                         PixelProgressBar(value: item.fraction, height: 3)
+                    } else if item.state == .reading, let reading {
+                        PixelProgressBar(value: reading.fraction, height: 3)
                     }
                     if item.state == .failed, let message = item.message {
                         Text(verbatim: message)
@@ -515,7 +541,7 @@ struct BatchProgressRow: View {
     }
 
     private var accessibilityText: String {
-        var parts = [title, BatchFormat.stateText(item)]
+        var parts = [title, stateText]
         if item.state == .failed, let message = item.message { parts.append(message) }
         return parts.joined(separator: ", ")
     }
