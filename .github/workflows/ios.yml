@@ -18,10 +18,13 @@ on:
         type: string
         default: ""
       runner:
+        # The Intel images are a separate pool: use one when the Apple-silicon runners are full
+        # ("The job was not acquired by Runner of type hosted"). The IPA is an arm64 device build
+        # either way; only the simulator the tests run in differs.
         description: "macOS runner image"
         type: choice
         default: macos-latest
-        options: [macos-latest, macos-26, macos-15]
+        options: [macos-latest, macos-26, macos-15, macos-26-intel, macos-15-intel]
 
 concurrency:
   # A manual dispatch (e.g. simulator tests) must not cancel the push run of the same branch.
